@@ -2,7 +2,18 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 
 const BASE_URL = (process.env.SINOGATE_BASE_URL || 'https://api.sinogate.ai/v1').replace(/\/+$/, '')
 
-function getApiKey() {
+async function resolveApiKey(ctx) {
+  try {
+    const credentials = ctx.get?.('credentials')
+    if (credentials?.resolve) {
+      const hit = await credentials.resolve('SINOGATE_API_KEY')
+      if (hit?.value && String(hit.value).trim()) {
+        return String(hit.value).trim()
+      }
+    }
+  } catch {
+    // fallback to process.env
+  }
   return (process.env.SINOGATE_API_KEY || '').trim()
 }
 
@@ -86,9 +97,9 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const apiKey = getApiKey()
+        const apiKey = await resolveApiKey(ctx)
         if (!apiKey) {
-          throw new Error('Missing SINOGATE_API_KEY environment variable. Create a key at https://sinogate.ai/app/keys')
+          throw new Error('Missing SinoGate API key: save your sk-sg-... key in DSH Settings -> Models -> SinoGate, or set SINOGATE_API_KEY.')
         }
         const body = {
           model: args.model || 'dola-seedream-5-5-261028',
@@ -133,9 +144,9 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const apiKey = getApiKey()
+        const apiKey = await resolveApiKey(ctx)
         if (!apiKey) {
-          throw new Error('Missing SINOGATE_API_KEY environment variable. Create a key at https://sinogate.ai/app/keys')
+          throw new Error('Missing SinoGate API key: save your sk-sg-... key in DSH Settings -> Models -> SinoGate, or set SINOGATE_API_KEY.')
         }
         const modelIds = (args.models || 'deepseek-v4-1-flash-261017,qwen4-max,glm-5.4')
           .split(',')
