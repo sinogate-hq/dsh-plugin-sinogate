@@ -1,8 +1,7 @@
-- insert:
-    - id: llm-pi-ai-sinogate
-      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
-      config:
-        provider: sinogate
+- id: llm-pi-ai
+  config:
+    providers:
+      sinogate:
         displayName: SinoGate
         apiKeyEnv: SINOGATE_API_KEY
         api: openai-completions
@@ -61,5 +60,6 @@
             contextWindow: 131072
             maxTokens: 32768
             input: [text]
+- insert:
     - id: sinogate-tools
       name: '@sinogate/dsh-plugin'
