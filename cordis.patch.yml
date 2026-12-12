@@ -1,0 +1,65 @@
+- insert:
+    - id: llm-pi-ai-sinogate
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      config:
+        provider: sinogate
+        displayName: SinoGate
+        apiKeyEnv: SINOGATE_API_KEY
+        api: openai-completions
+        baseURL: https://api.sinogate.ai/v1
+        retryPolicy:
+          mode: normal
+          maxRetries: 3
+        models:
+          - id: deepseek-v4-1-flash-261017
+            name: DeepSeek-V4.1-Flash
+            contextWindow: 1048576
+            maxTokens: 128000
+            input: [text, image]
+          - id: deepseek-v4-1-flash-economy-261017
+            name: DeepSeek-V4.1-Flash Economy
+            contextWindow: 1048576
+            maxTokens: 128000
+            input: [text, image]
+          - id: deepseek-v4-pro-ga-260813
+            name: DeepSeek-V4-Pro
+            contextWindow: 1048576
+            maxTokens: 128000
+            input: [text]
+          - id: qwen4-max
+            name: Qwen4-Max
+            contextWindow: 1000000
+            maxTokens: 65536
+            input: [text, image]
+          - id: qwen3.8-max
+            name: Qwen3.8-Max
+            contextWindow: 1000000
+            maxTokens: 65536
+            input: [text, image]
+          - id: qwen3.6-flash
+            name: Qwen3.6-Flash
+            contextWindow: 1000000
+            maxTokens: 65536
+            input: [text]
+          - id: glm-5.4
+            name: GLM-5.4
+            contextWindow: 200000
+            maxTokens: 65536
+            input: [text, image]
+          - id: kimi-k3.1-pro
+            name: Kimi-K3.1-Pro
+            contextWindow: 262144
+            maxTokens: 65536
+            input: [text, image]
+          - id: MiniMax-M2.5
+            name: MiniMax M2.5
+            contextWindow: 1000000
+            maxTokens: 65536
+            input: [text]
+          - id: teleai/xing4.1-preview:free
+            name: Xing4.1-Preview (Free)
+            contextWindow: 131072
+            maxTokens: 32768
+            input: [text]
+    - id: sinogate-tools
+      name: '@sinogate/dsh-plugin'

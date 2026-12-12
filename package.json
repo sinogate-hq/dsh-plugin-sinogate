@@ -1,0 +1,48 @@
+{
+  "name": "@sinogate/dsh-plugin",
+  "version": "0.1.1",
+  "description": "SinoGate (sinogate.ai) plugin for DeepSeek Harness: one-click provider for China's frontier LLMs (DeepSeek V4.1, Qwen4-Max, GLM-5.4, Kimi-K3.1-Pro, MiniMax) with Stripe USD billing, plus image generation & multi-model comparison tools.",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "sinogate",
+    "deepseek",
+    "qwen",
+    "glm",
+    "kimi",
+    "llm-gateway"
+  ],
+  "homepage": "https://sinogate.ai/docs/use-cases/deepseek-harness",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sinogate-admin/dsh-plugin-sinogate.git"
+  },
+  "author": "SHANXUAN TECHNOLOGY LIMITED <contact@sinogate.ai>",
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "dsh": ">=0.2.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.2.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
