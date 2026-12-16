@@ -17,6 +17,16 @@ async function resolveApiKey(ctx) {
   return (process.env.SINOGATE_API_KEY || '').trim()
 }
 
+async function requireApiKey(ctx) {
+  const apiKey = await resolveApiKey(ctx)
+  if (!apiKey) {
+    throw new Error(
+      'Missing SinoGate API key: save your sk-sg-... key in DSH Settings -> Models -> SinoGate, or set SINOGATE_API_KEY.',
+    )
+  }
+  return apiKey
+}
+
 async function fetchJson(url, options = {}) {
   const res = await fetch(url, options)
   const text = await res.text()
@@ -33,6 +43,66 @@ async function fetchJson(url, options = {}) {
   return data
 }
 
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error('Aborted'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      clearTimeout(timer)
+      reject(signal.reason || new Error('Aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function isTerminalVideoStatus(status) {
+  return ['succeeded', 'failed', 'expired', 'cancelled'].includes(String(status || '').toLowerCase())
+}
+
+function formatVideoResult(job) {
+  const status = job?.status || 'unknown'
+  const lines = [
+    `Job ID: ${job?.id || '-'}`,
+    `Model: ${job?.model || '-'}`,
+    `Status: ${status}`,
+  ]
+  if (status === 'succeeded' && job?.url) {
+    lines.push(`MP4 URL: ${job.url}`)
+    lines.push('Note: Temporary upstream URL (~24h expiry); download promptly.')
+  }
+  if (job?.cost != null) {
+    const unit = String(job.currency || 'USD').toUpperCase() === 'CNY' ? '¥' : '$'
+    lines.push(`Cost: ${unit}${job.cost}`)
+  }
+  if (job?.error) {
+    const detail = job.error.detail || job.error.message || job.error.code || JSON.stringify(job.error)
+    lines.push(`Error: ${detail}`)
+  }
+  return lines.join('\n')
+}
+
+async function pollVideoUntilDone(apiKey, id, maxWaitSec, signal) {
+  const deadline = Date.now() + Math.max(0, maxWaitSec) * 1000
+  let latest = await fetchJson(`${BASE_URL}/videos/${encodeURIComponent(id)}`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+    signal,
+  })
+  while (!isTerminalVideoStatus(latest?.status) && Date.now() < deadline) {
+    await sleep(5000, signal)
+    latest = await fetchJson(`${BASE_URL}/videos/${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal,
+    })
+  }
+  return latest
+}
+
 export const name = 'sinogate-tools'
 export const inject = ['tools']
 
@@ -40,11 +110,11 @@ export function apply(ctx) {
   ctx.tools.register(
     defineTool({
       name: 'sinogate_list_models',
-      description: 'List all currently live models available on SinoGate (sinogate.ai), optionally filtered by keyword.',
+      description: 'List all currently live chat, image, and video models available on SinoGate (sinogate.ai), optionally filtered by keyword.',
       parameters: {
         query: {
           type: 'string',
-          description: 'Optional filter keyword, e.g. deepseek, qwen, glm, kimi, seedream',
+          description: 'Optional filter keyword, e.g. deepseek, qwen, glm, kimi, seedream, seedance, wan',
         },
       },
       output: {
@@ -57,7 +127,9 @@ export function apply(ctx) {
         const q = (args.query || '').trim().toLowerCase()
         const filtered = q
           ? list.filter((m) =>
-              `${m.id || ''} ${m.display_name || ''} ${m.description || ''}`.toLowerCase().includes(q),
+              `${m.id || ''} ${m.display_name || ''} ${m.description || ''} ${(m.modalities || []).join(' ')}`
+                .toLowerCase()
+                .includes(q),
             )
           : list
         if (!filtered.length) {
@@ -76,20 +148,25 @@ export function apply(ctx) {
   ctx.tools.register(
     defineTool({
       name: 'sinogate_generate_image',
-      description: 'Generate an image via SinoGate (defaults to dola-seedream-5-5-261028) and return the image URL. Requires SINOGATE_API_KEY.',
+      description:
+        'Generate or edit an image via SinoGate (defaults to dola-seedream-5-5-261028) and return the image URL. Pass image_url for reference-image editing. Requires SINOGATE_API_KEY.',
       parameters: {
         prompt: {
           type: 'string',
           required: true,
-          description: 'Image generation prompt',
+          description: 'Image generation or editing prompt',
         },
         model: {
           type: 'string',
-          description: 'Model ID, defaults to dola-seedream-5-5-261028',
+          description: 'Model ID, defaults to dola-seedream-5-5-261028 (also supports qwen-image-3.0, wan2.7-image, etc.)',
         },
         size: {
           type: 'string',
           description: 'Optional resolution, e.g. 1024x1024, 2K, 1920x1080',
+        },
+        image_url: {
+          type: 'string',
+          description: 'Optional public HTTPS image URL or base64 data URL for reference-image editing',
         },
       },
       output: {
@@ -97,16 +174,17 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const apiKey = await resolveApiKey(ctx)
-        if (!apiKey) {
-          throw new Error('Missing SinoGate API key: save your sk-sg-... key in DSH Settings -> Models -> SinoGate, or set SINOGATE_API_KEY.')
-        }
+        const apiKey = await requireApiKey(ctx)
+        const model = args.model || 'dola-seedream-5-5-261028'
+        const hasRef = Boolean(args.image_url && String(args.image_url).trim())
         const body = {
-          model: args.model || 'dola-seedream-5-5-261028',
+          model,
           prompt: args.prompt,
         }
         if (args.size) body.size = args.size
-        const data = await fetchJson(`${BASE_URL}/images/generations`, {
+        if (hasRef) body.image = String(args.image_url).trim()
+        const endpoint = hasRef ? `${BASE_URL}/images/edits` : `${BASE_URL}/images/generations`
+        const data = await fetchJson(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -119,7 +197,161 @@ export function apply(ctx) {
         if (!urls.length) {
           return JSON.stringify(data)
         }
-        return `Generated image (${body.model}):\n${urls.map((u, i) => `${i + 1}. ${u}`).join('\n')}`
+        const label = hasRef ? 'Edited image' : 'Generated image'
+        return `${label} (${model}):\n${urls.map((u, i) => `${i + 1}. ${u}`).join('\n')}`
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'sinogate_generate_video',
+      description:
+        'Generate a text-to-video or image-to-video clip via SinoGate (Seedance 2.0 / 2.5, Wan 3.0, etc.). Waits for completion by default and returns the MP4 URL. Requires SINOGATE_API_KEY.',
+      parameters: {
+        prompt: {
+          type: 'string',
+          required: true,
+          description: 'Video scene and motion description',
+        },
+        model: {
+          type: 'string',
+          description:
+            'Video model ID, defaults to dreamina-seedance-2-0-fast-260128 (also supports doubao-seedance-2-5-flash, doubao-seedance-2-5, wan3.0-video, etc.)',
+        },
+        image_url: {
+          type: 'string',
+          description: 'Optional first-frame public HTTPS image URL or data URL for image-to-video (i2v)',
+        },
+        duration: {
+          type: 'number',
+          description: 'Video length in seconds, default 5',
+        },
+        resolution: {
+          type: 'string',
+          description: 'Resolution: 480P / 720P / 1080P, default 720P',
+        },
+        ratio: {
+          type: 'string',
+          description: 'Aspect ratio: 16:9 / 9:16 / 1:1 / 4:3 / 3:4 (omitted automatically for Seedance 2.5 i2v)',
+        },
+        wait: {
+          type: 'boolean',
+          description: 'Wait up to 180s for the MP4 to finish (default true)',
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(args, exec) {
+        const apiKey = await requireApiKey(ctx)
+        const model = (args.model || 'dreamina-seedance-2-0-fast-260128').trim()
+        const body = {
+          model,
+          prompt: args.prompt,
+          duration: Number(args.duration) > 0 ? Math.round(Number(args.duration)) : 5,
+          resolution: (args.resolution || '720P').trim(),
+        }
+        const imageUrl = args.image_url ? String(args.image_url).trim() : ''
+        if (imageUrl) {
+          body.image_url = imageUrl
+        }
+        const isSeedance25I2v = imageUrl && model.toLowerCase().includes('seedance-2-5')
+        if (args.ratio && !isSeedance25I2v) {
+          body.ratio = String(args.ratio).trim()
+        }
+
+        const created = await fetchJson(`${BASE_URL}/videos`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: exec.signal,
+        })
+
+        const shouldWait = args.wait !== false
+        if (!shouldWait || !created?.id) {
+          return `${formatVideoResult(created)}\nUse sinogate_check_video_status with this job ID to poll progress.`
+        }
+
+        const finalJob = await pollVideoUntilDone(apiKey, created.id, 180, exec.signal)
+        if (!isTerminalVideoStatus(finalJob?.status)) {
+          return `${formatVideoResult(finalJob)}\nStill rendering; call sinogate_check_video_status (id="${created.id}") shortly to get the MP4 URL.`
+        }
+        return formatVideoResult(finalJob)
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'sinogate_check_video_status',
+      description: 'Check the status of a SinoGate video job and optionally wait for it to finish, returning the MP4 URL on success. Requires SINOGATE_API_KEY.',
+      parameters: {
+        id: {
+          type: 'string',
+          required: true,
+          description: 'Video job ID (e.g. vid_xxx)',
+        },
+        wait_seconds: {
+          type: 'number',
+          description: 'Optional max seconds to wait (default 25, max 120)',
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(args, exec) {
+        const apiKey = await requireApiKey(ctx)
+        const waitSec = Math.min(120, Math.max(0, Number(args.wait_seconds ?? 25) || 0))
+        const job = await pollVideoUntilDone(apiKey, String(args.id).trim(), waitSec, exec.signal)
+        return formatVideoResult(job)
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'sinogate_get_balance',
+      description: 'Check live available balance, voucher balance, and current API key spend/cap on SinoGate. Requires SINOGATE_API_KEY.',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(_args, exec) {
+        const apiKey = await requireApiKey(ctx)
+        const data = await fetchJson(`${BASE_URL}/balance`, {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: exec.signal,
+        })
+        const lines = [
+          `Available balance: ${data.available_balance_display ?? data.available_balance ?? '-'} (${data.currency || 'USD'})`,
+        ]
+        if (data.cash_balance_display != null) {
+          lines.push(`Cash balance: ${data.cash_balance_display}`)
+        }
+        if (data.voucher_balance_display != null) {
+          lines.push(`Voucher balance: ${data.voucher_balance_display}`)
+        }
+        if (data.api_key) {
+          const k = data.api_key
+          lines.push(`API key: ${k.prefix || '-'} (status: ${k.status || '-'})`)
+          if (k.spend_used_display != null) {
+            lines.push(`Key spend used: ${k.spend_used_display}`)
+          }
+          if (k.spend_limit_display != null) {
+            lines.push(`Key spend cap: ${k.spend_limit_display} (remaining: ${k.spend_remaining_display ?? '-'})`)
+          }
+        }
+        if (data.topup_url) {
+          lines.push(`Top up: ${data.topup_url}`)
+        }
+        return lines.join('\n')
       },
     }),
   )
@@ -144,10 +376,7 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const apiKey = await resolveApiKey(ctx)
-        if (!apiKey) {
-          throw new Error('Missing SinoGate API key: save your sk-sg-... key in DSH Settings -> Models -> SinoGate, or set SINOGATE_API_KEY.')
-        }
+        const apiKey = await requireApiKey(ctx)
         const modelIds = (args.models || 'deepseek-v4-1-flash-261017,qwen4-max,glm-5.4')
           .split(',')
           .map((s) => s.trim())
