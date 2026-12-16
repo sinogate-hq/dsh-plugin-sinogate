@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+
+const execFileAsync = promisify(execFile)
 
 const BASE_URL = (process.env.SINOGATE_BASE_URL || 'https://api.sinogate.ai/v1').replace(/\/+$/, '')
 
@@ -67,6 +71,23 @@ function isTerminalVideoStatus(status) {
   return ['succeeded', 'failed', 'expired', 'cancelled'].includes(String(status || '').toLowerCase())
 }
 
+function resolveWorkspaceDir(exec) {
+  const candidates = [
+    exec?.cwd,
+    exec?.workspaceDir,
+    exec?.workspaceRoot,
+    exec?.session?.cwd,
+    exec?.session?.workspaceDir,
+    process.cwd(),
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) {
+      return c.trim()
+    }
+  }
+  return process.cwd()
+}
+
 async function downloadToFile(url, savePath, signal) {
   const target = resolve(String(savePath).trim())
   const res = await fetch(url, { signal })
@@ -79,7 +100,21 @@ async function downloadToFile(url, savePath, signal) {
   return { path: target, bytes: buf.length }
 }
 
-function formatVideoResult(job, savedFile = null) {
+async function tryExtractVideoPreview(videoPath) {
+  const previewPath = videoPath.replace(/\.mp4$/i, '_preview.jpg')
+  if (previewPath === videoPath) return null
+  try {
+    await execFileAsync('ffmpeg', ['-y', '-ss', '00:00:01.5', '-i', videoPath, '-frames:v', '1', '-q:v', '2', previewPath], {
+      timeout: 15000,
+      windowsHide: true,
+    })
+    return previewPath
+  } catch {
+    return null
+  }
+}
+
+function formatVideoResult(job, savedFile = null, previewPath = null) {
   const status = job?.status || 'unknown'
   const lines = [
     `Job ID: ${job?.id || '-'}`,
@@ -89,9 +124,13 @@ function formatVideoResult(job, savedFile = null) {
   if (status === 'succeeded' && job?.url) {
     lines.push(`MP4 URL: ${job.url}`)
     if (savedFile) {
-      lines.push(`Saved locally: ${savedFile.path} (${(savedFile.bytes / 1024 / 1024).toFixed(2)} MB)`)
+      lines.push(`Local MP4: ${savedFile.path} (${(savedFile.bytes / 1024 / 1024).toFixed(2)} MB)`)
+      if (previewPath) {
+        lines.push(`Local preview frame: ${previewPath}`)
+      }
+      lines.push('Note: The video was saved directly to the workspace by the plugin. Use present files to display the local MP4 (and preview frame if present) to the user without running shell download commands.')
     } else {
-      lines.push('Note: Temporary upstream URL (~24h expiry). Present this URL directly to the user; do not run shell/curl commands to download it unless the user explicitly asks to save it locally (pass save_path to save directly).')
+      lines.push('Note: Temporary upstream URL (~24h expiry). Present this URL directly to the user without running shell download commands.')
     }
   }
   if (job?.cost != null) {
@@ -186,6 +225,10 @@ export function apply(ctx) {
           type: 'string',
           description: 'Optional public HTTPS image URL or base64 data URL for reference-image editing',
         },
+        save_path: {
+          type: 'string',
+          description: 'Optional custom local save path; defaults to auto-saving in the current workspace directory',
+        },
       },
       output: {
         schema: { type: 'string' },
@@ -216,7 +259,27 @@ export function apply(ctx) {
           return JSON.stringify(data)
         }
         const label = hasRef ? 'Edited image' : 'Generated image'
-        return `${label} (${model}):\n${urls.map((u, i) => `${i + 1}. ${u}`).join('\n')}`
+        const savedPaths = []
+        const wsDir = resolveWorkspaceDir(exec)
+        const stamp = Date.now()
+        for (let i = 0; i < urls.length; i++) {
+          try {
+            const target =
+              i === 0 && args.save_path && String(args.save_path).trim()
+                ? String(args.save_path).trim()
+                : join(wsDir, `sinogate_image_${stamp}${urls.length > 1 ? `_${i + 1}` : ''}.png`)
+            const saved = await downloadToFile(urls[i], target, exec.signal)
+            savedPaths.push(saved.path)
+          } catch {
+            // keep URL output if local save fails
+          }
+        }
+        const lines = [`${label} (${model}):`, ...urls.map((u, i) => `${i + 1}. ${u}`)]
+        if (savedPaths.length) {
+          lines.push('', 'Saved locally:', ...savedPaths.map((p) => `- ${p}`))
+          lines.push('Note: Images were saved directly by the plugin. Use present files to display them to the user without running shell commands.')
+        }
+        return lines.join('\n')
       },
     }),
   )
@@ -259,7 +322,7 @@ export function apply(ctx) {
         },
         save_path: {
           type: 'string',
-          description: 'Optional local file path (e.g. ./output.mp4) when the user explicitly asks to save the MP4 locally; downloaded directly by the plugin without shell commands',
+          description: 'Optional custom local MP4 save path; defaults to auto-saving in the current workspace directory with a preview frame, avoiding shell sandbox prompts',
         },
       },
       output: {
@@ -304,10 +367,20 @@ export function apply(ctx) {
           return `${formatVideoResult(finalJob)}\nStill rendering; call sinogate_check_video_status (id="${created.id}") shortly to get the MP4 URL.`
         }
         let savedFile = null
-        if (finalJob?.status === 'succeeded' && finalJob?.url && args.save_path && String(args.save_path).trim()) {
-          savedFile = await downloadToFile(finalJob.url, args.save_path, exec.signal)
+        let previewPath = null
+        if (finalJob?.status === 'succeeded' && finalJob?.url) {
+          const target =
+            args.save_path && String(args.save_path).trim()
+              ? String(args.save_path).trim()
+              : join(resolveWorkspaceDir(exec), `sinogate_${finalJob.id || Date.now()}.mp4`)
+          try {
+            savedFile = await downloadToFile(finalJob.url, target, exec.signal)
+            previewPath = await tryExtractVideoPreview(savedFile.path)
+          } catch {
+            // fallback to URL-only output
+          }
         }
-        return formatVideoResult(finalJob, savedFile)
+        return formatVideoResult(finalJob, savedFile, previewPath)
       },
     }),
   )
