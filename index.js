@@ -467,7 +467,7 @@ export function apply(ctx) {
         },
         models: {
           type: 'string',
-          description: 'Comma-separated model IDs (2–4), defaults to deepseek-v4-1-flash-261017,qwen4-max,glm-5.4',
+          description: 'Comma-separated model IDs (2–4), defaults to deepseek-v4-1-flash-261214,qwen4-max,glm-5.4',
         },
       },
       output: {
@@ -476,7 +476,7 @@ export function apply(ctx) {
       },
       async execute(args, exec) {
         const apiKey = await requireApiKey(ctx)
-        const modelIds = (args.models || 'deepseek-v4-1-flash-261017,qwen4-max,glm-5.4')
+        const modelIds = (args.models || 'deepseek-v4-1-flash-261214,qwen4-max,glm-5.4')
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean)
