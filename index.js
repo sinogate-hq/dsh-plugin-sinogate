@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 const BASE_URL = (process.env.SINOGATE_BASE_URL || 'https://api.sinogate.ai/v1').replace(/\/+$/, '')
@@ -65,7 +67,19 @@ function isTerminalVideoStatus(status) {
   return ['succeeded', 'failed', 'expired', 'cancelled'].includes(String(status || '').toLowerCase())
 }
 
-function formatVideoResult(job) {
+async function downloadToFile(url, savePath, signal) {
+  const target = resolve(String(savePath).trim())
+  const res = await fetch(url, { signal })
+  if (!res.ok) {
+    throw new Error(`Download failed (HTTP ${res.status})`)
+  }
+  const buf = Buffer.from(await res.arrayBuffer())
+  await mkdir(dirname(target), { recursive: true })
+  await writeFile(target, buf)
+  return { path: target, bytes: buf.length }
+}
+
+function formatVideoResult(job, savedFile = null) {
   const status = job?.status || 'unknown'
   const lines = [
     `Job ID: ${job?.id || '-'}`,
@@ -74,7 +88,11 @@ function formatVideoResult(job) {
   ]
   if (status === 'succeeded' && job?.url) {
     lines.push(`MP4 URL: ${job.url}`)
-    lines.push('Note: Temporary upstream URL (~24h expiry); download promptly.')
+    if (savedFile) {
+      lines.push(`Saved locally: ${savedFile.path} (${(savedFile.bytes / 1024 / 1024).toFixed(2)} MB)`)
+    } else {
+      lines.push('Note: Temporary upstream URL (~24h expiry). Present this URL directly to the user; do not run shell/curl commands to download it unless the user explicitly asks to save it locally (pass save_path to save directly).')
+    }
   }
   if (job?.cost != null) {
     const unit = String(job.currency || 'USD').toUpperCase() === 'CNY' ? '¥' : '$'
@@ -239,6 +257,10 @@ export function apply(ctx) {
           type: 'boolean',
           description: 'Wait up to 180s for the MP4 to finish (default true)',
         },
+        save_path: {
+          type: 'string',
+          description: 'Optional local file path (e.g. ./output.mp4) when the user explicitly asks to save the MP4 locally; downloaded directly by the plugin without shell commands',
+        },
       },
       output: {
         schema: { type: 'string' },
@@ -281,7 +303,11 @@ export function apply(ctx) {
         if (!isTerminalVideoStatus(finalJob?.status)) {
           return `${formatVideoResult(finalJob)}\nStill rendering; call sinogate_check_video_status (id="${created.id}") shortly to get the MP4 URL.`
         }
-        return formatVideoResult(finalJob)
+        let savedFile = null
+        if (finalJob?.status === 'succeeded' && finalJob?.url && args.save_path && String(args.save_path).trim()) {
+          savedFile = await downloadToFile(finalJob.url, args.save_path, exec.signal)
+        }
+        return formatVideoResult(finalJob, savedFile)
       },
     }),
   )
