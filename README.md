@@ -4,7 +4,7 @@ Official [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harn
 
 Adds a dedicated **SinoGate** provider card to DeepSeek Harness plus built-in image/video generation, live balance & model comparison tools:
 
-- **One key for China's frontier LLMs**: Pre-configured with `DeepSeek-V4.1-Flash`, `DeepSeek-V4.1-Flash Economy`, `DeepSeek-V4-Pro`, `Qwen4-Max`, `Qwen3.8-Max`, `Qwen3.6-Flash`, `GLM-5.4`, `Kimi-K3.1-Pro`, `MiniMax-M2.5`, and `Xing4.1-Preview (Free)`—with native multimodal vision input enabled.
+- **One key for China's frontier LLMs**: Pre-configured with `DeepSeek-V4.1-Flash`, `DeepSeek-V4.1-Flash Economy`, `DeepSeek-V4-Pro`, `Qwen4-Max`, `Qwen3.8-Max`, `Qwen3.6-Flash`, `GLM-5.4`, `Kimi-K3.1-Pro`, and `MiniMax-M3`—with native multimodal vision input enabled.
 - **Direct USD billing & better-than-official pricing**: Pay via Stripe in USD (no Chinese entity or Alipay needed), enjoy discounts below official list rates, automatic upstream failover, and upstream off-peak pass-through.
 - **6 Built-in Agent tools (v0.2.0)**:
   - `sinogate_list_models`: Browse live SinoGate chat, image, and video models

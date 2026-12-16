@@ -50,15 +50,10 @@
             contextWindow: 262144
             maxTokens: 65536
             input: [text, image]
-          - id: MiniMax-M2.5
-            name: MiniMax M2.5
+          - id: MiniMax-M3
+            name: MiniMax-M3
             contextWindow: 1000000
             maxTokens: 65536
-            input: [text]
-          - id: teleai/xing4.1-preview:free
-            name: Xing4.1-Preview (Free)
-            contextWindow: 131072
-            maxTokens: 32768
             input: [text]
 - insert:
     - id: sinogate-tools
