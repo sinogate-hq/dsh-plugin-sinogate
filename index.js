@@ -7,6 +7,94 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 const execFileAsync = promisify(execFile)
 
 const BASE_URL = (process.env.SINOGATE_BASE_URL || 'https://api.sinogate.ai/v1').replace(/\/+$/, '')
+const CATALOG_URL = (process.env.SINOGATE_CATALOG_URL || 'https://sinogate.ai/admin/models').replace(/\/+$/, '')
+
+function fmtNum(n) {
+  const num = Number(n)
+  if (!Number.isFinite(num)) return ''
+  return String(Number(num.toFixed(4)))
+}
+
+function formatUsdPricing(catalog) {
+  if (!catalog) return ''
+  if (catalog.free) return 'Free'
+  const p = catalog.pricing
+  if (!p) return ''
+  const expr = String(p.billing_expr || '').trim()
+
+  if (expr.startsWith('video:')) {
+    try {
+      const cfg = JSON.parse(expr.slice(6))
+      if (Array.isArray(cfg?.bands) && cfg.bands.length) {
+        const parts = cfg.bands
+          .map((b) => {
+            const rate = b.usdPerSec ?? b.perSec ?? b.audio ?? b.noAudio
+            if (rate == null) return ''
+            return `${b.name} $${fmtNum(rate)}/s`
+          })
+          .filter(Boolean)
+        if (parts.length) return parts.join(' / ')
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (expr.startsWith('image:')) {
+    try {
+      const cfg = JSON.parse(expr.slice(6))
+      if (cfg?.kind === 'flat' && cfg.usd != null) {
+        return `$${fmtNum(cfg.usd)}/img`
+      }
+      if (Array.isArray(cfg?.bands) && cfg.bands.length) {
+        const parts = cfg.bands
+          .map((b) => (b.output != null ? `${b.name} $${fmtNum(b.output)}/img` : ''))
+          .filter(Boolean)
+        if (parts.length) return parts.join(' / ')
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (p.per_image != null && Number(p.per_image) > 0) {
+    return `$${fmtNum(p.per_image)}/img`
+  }
+
+  const parts = []
+  if (p.input_per_1m_tokens != null && Number(p.input_per_1m_tokens) > 0) {
+    parts.push(`in $${fmtNum(p.input_per_1m_tokens)}/1M`)
+  }
+  if (p.output_per_1m_tokens != null && Number(p.output_per_1m_tokens) > 0) {
+    parts.push(`out $${fmtNum(p.output_per_1m_tokens)}/1M`)
+  }
+  if (p.cache_input_per_1m_tokens != null && Number(p.cache_input_per_1m_tokens) > 0) {
+    parts.push(`cache $${fmtNum(p.cache_input_per_1m_tokens)}/1M`)
+  }
+  if (parts.length) {
+    const offPeak = /tier\("idle"/i.test(expr) ? ' (off-peak discount)' : ''
+    return parts.join(' · ') + offPeak
+  }
+  return ''
+}
+
+function formatCapabilitiesEn(catalog) {
+  const gp = catalog?.generation_params
+  if (!gp || typeof gp !== 'object') return ''
+  const parts = []
+  if (Array.isArray(gp.video_resolutions) && gp.video_resolutions.length) {
+    parts.push(`res ${gp.video_resolutions.join('/')}`)
+  }
+  if (Array.isArray(gp.video_durations) && gp.video_durations.length) {
+    const min = gp.video_durations[0]
+    const max = gp.video_durations[gp.video_durations.length - 1]
+    parts.push(`dur ${min === max ? `${min}s` : `${min}-${max}s`}`)
+  }
+  if (Array.isArray(gp.image_sizes) && gp.image_sizes.length) {
+    parts.push(`sizes ${gp.image_sizes.join('/')}`)
+  }
+  return parts.join(', ')
+}
 
 async function resolveApiKey(ctx) {
   try {
@@ -205,11 +293,11 @@ export function apply(ctx) {
   ctx.tools.register(
     defineTool({
       name: 'sinogate_list_models',
-      description: 'List all currently live chat, image, and video models available on SinoGate (sinogate.ai), optionally filtered by keyword.',
+      description: 'List all currently live chat, image, and video models available on SinoGate (sinogate.ai) with live public USD pricing and video/image options, optionally filtered by keyword.',
       parameters: {
         query: {
           type: 'string',
-          description: 'Optional filter keyword, e.g. deepseek, qwen, glm, kimi, seedream, seedance, wan',
+          description: 'Optional filter keyword, e.g. deepseek, qwen, glm, kimi, seedream, seedance, wan, video, image',
         },
       },
       output: {
@@ -217,8 +305,19 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const data = await fetchJson(`${BASE_URL}/models`, { signal: exec.signal })
+        const [data, catalogRes] = await Promise.all([
+          fetchJson(`${BASE_URL}/models`, { signal: exec.signal }),
+          fetchJson(CATALOG_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+            signal: exec.signal,
+          }).catch(() => null),
+        ])
         const list = Array.isArray(data?.data) ? data.data : []
+        const catalogRaw = catalogRes?.data
+        const catalogList = Array.isArray(catalogRaw) ? catalogRaw : (catalogRaw?.data ?? [])
+        const catalogById = new Map(catalogList.map((m) => [m.id, m]))
         const q = (args.query || '').trim().toLowerCase()
         const filtered = q
           ? list.filter((m) =>
@@ -232,8 +331,12 @@ export function apply(ctx) {
         }
         return filtered
           .map((m) => {
+            const cat = catalogById.get(m.id)
             const mods = Array.isArray(m.modalities) ? m.modalities.join(', ') : 'chat'
-            return `- ${m.id} (${m.display_name || m.id}) [${mods}]`
+            const price = formatUsdPricing(cat)
+            const caps = formatCapabilitiesEn(cat)
+            const extras = [price ? `price: ${price}` : '', caps].filter(Boolean).join(' | ')
+            return `- ${m.id} (${m.display_name || m.id}) [${mods}]${extras ? ` — ${extras}` : ''}`
           })
           .join('\n')
       },
