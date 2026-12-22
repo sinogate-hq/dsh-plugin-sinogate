@@ -15,6 +15,58 @@ function fmtNum(n) {
   return String(Number(num.toFixed(4)))
 }
 
+function formatTierRatesEn(formula) {
+  const pick = (re) => {
+    const m = formula.match(re)
+    return m ? Number(m[1]) : null
+  }
+  const p = pick(/\bp\s*\*\s*([\d.]+)/)
+  const c = pick(/\bc\s*\*\s*([\d.]+)/)
+  const cr = pick(/\bcr\s*\*\s*([\d.]+)/)
+  const cc = pick(/\bcc\s*\*\s*([\d.]+)/)
+  const parts = []
+  if (p != null) parts.push(`in $${fmtNum(p)}`)
+  if (c != null) parts.push(`out $${fmtNum(c)}`)
+  if (cr != null) parts.push(`cache-read $${fmtNum(cr)}`)
+  if (cc != null) parts.push(`cache-write $${fmtNum(cc)}`)
+  return parts.join('/')
+}
+
+function formatChatBillingExprEn(expr) {
+  const tiers = []
+  const re = /tier\(\s*"([^"]+)"\s*,\s*([^)]+)\)/g
+  let m
+  while ((m = re.exec(expr)) !== null) {
+    const rates = formatTierRatesEn(m[2])
+    if (rates) tiers.push({ name: m[1], rates })
+  }
+  if (!tiers.length) return ''
+
+  const peak = tiers.find((t) => t.name === 'peak')
+  const idle = tiers.find((t) => t.name === 'idle')
+  if (peak && idle) {
+    let windowHint = ''
+    if (/weekday\([^)]*\)\s*>=\s*1[\s\S]*hour\([^)]*\)\s*>=\s*9[\s\S]*hour\([^)]*\)\s*<\s*18/.test(expr)) {
+      windowHint = '(Mon-Fri 09-12/14-18 CST)'
+    } else if (/hour\([^)]*\)\s*>=\s*8[\s\S]*hour\([^)]*\)\s*<\s*22/.test(expr)) {
+      windowHint = '(08-22 CST)'
+    }
+    return `peak${windowHint} ${peak.rates}; off-peak ${idle.rates} (per 1M tokens)`
+  }
+
+  const lenMatch = expr.match(/len\s*<=\s*(\d+)/)
+  if (lenMatch && tiers.length >= 2) {
+    const n = Number(lenMatch[1])
+    const threshold = n >= 1000 && n % 1000 === 0 ? `${n / 1000}K` : String(n)
+    return `<=${threshold} ${tiers[0].rates}; >${threshold} ${tiers[1].rates} (per 1M tokens)`
+  }
+
+  if (tiers.length === 1) {
+    return `${tiers[0].rates} (per 1M tokens)`
+  }
+  return `${tiers.map((t) => `${t.name} ${t.rates}`).join('; ')} (per 1M tokens)`
+}
+
 function formatUsdPricing(catalog) {
   if (!catalog) return ''
   if (catalog.free) return 'Free'
@@ -57,23 +109,27 @@ function formatUsdPricing(catalog) {
     }
   }
 
+  if (expr && !expr.startsWith('video:') && !expr.startsWith('image:')) {
+    const tiered = formatChatBillingExprEn(expr)
+    if (tiered) return tiered
+  }
+
   if (p.per_image != null && Number(p.per_image) > 0) {
     return `$${fmtNum(p.per_image)}/img`
   }
 
   const parts = []
   if (p.input_per_1m_tokens != null && Number(p.input_per_1m_tokens) > 0) {
-    parts.push(`in $${fmtNum(p.input_per_1m_tokens)}/1M`)
+    parts.push(`in $${fmtNum(p.input_per_1m_tokens)}`)
   }
   if (p.output_per_1m_tokens != null && Number(p.output_per_1m_tokens) > 0) {
-    parts.push(`out $${fmtNum(p.output_per_1m_tokens)}/1M`)
+    parts.push(`out $${fmtNum(p.output_per_1m_tokens)}`)
   }
   if (p.cache_input_per_1m_tokens != null && Number(p.cache_input_per_1m_tokens) > 0) {
-    parts.push(`cache $${fmtNum(p.cache_input_per_1m_tokens)}/1M`)
+    parts.push(`cache-read $${fmtNum(p.cache_input_per_1m_tokens)}`)
   }
   if (parts.length) {
-    const offPeak = /tier\("idle"/i.test(expr) ? ' (off-peak discount)' : ''
-    return parts.join(' · ') + offPeak
+    return `${parts.join('/')} (per 1M tokens)`
   }
   return ''
 }
