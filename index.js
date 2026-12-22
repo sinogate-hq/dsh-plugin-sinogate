@@ -47,9 +47,9 @@ function formatChatBillingExprEn(expr) {
   if (peak && idle) {
     let windowHint = ''
     if (/weekday\([^)]*\)\s*>=\s*1[\s\S]*hour\([^)]*\)\s*>=\s*9[\s\S]*hour\([^)]*\)\s*<\s*18/.test(expr)) {
-      windowHint = '(Mon-Fri 09-12/14-18 CST)'
+      windowHint = '(Mon-Fri 09:00-12:00/14:00-18:00 UTC+8)'
     } else if (/hour\([^)]*\)\s*>=\s*8[\s\S]*hour\([^)]*\)\s*<\s*22/.test(expr)) {
-      windowHint = '(08-22 CST)'
+      windowHint = '(08:00-22:00 UTC+8)'
     }
     return `peak${windowHint} ${peak.rates}; off-peak ${idle.rates} (per 1M tokens)`
   }
