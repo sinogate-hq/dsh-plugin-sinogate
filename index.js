@@ -486,33 +486,42 @@ export function apply(ctx) {
     defineTool({
       name: 'sinogate_generate_video',
       description:
-        'Generate a text-to-video or image-to-video clip via SinoGate (Seedance 2.0 / 2.5, Wan 3.0, etc.). Waits for completion by default and returns the MP4 URL. Requires SINOGATE_API_KEY.',
+        'Generate or edit a video clip via SinoGate (Seedance 2.0 / 2.5 / 2.6, Wan 3.0, HappyWan, etc.) with text-to-video, image-to-video, or reference-video editing. Waits for completion by default and returns the MP4 URL. Requires SINOGATE_API_KEY.',
       parameters: {
         prompt: {
           type: 'string',
           required: true,
-          description: 'Video scene and motion description',
+          description: 'Video scene, motion, or edit instruction (when using reference_videos, refer to them as "Video 1" / "视频1")',
         },
         model: {
           type: 'string',
           description:
-            'Video model ID, defaults to dreamina-seedance-2-0-fast-260128 (also supports doubao-seedance-2-5-flash, doubao-seedance-2-5, wan3.0-video, etc.)',
+            'Video model ID, defaults to dreamina-seedance-2-0-fast-260128 (also supports happywan, happywan-prime, doubao-seedance-2-5-flash, doubao-seedance-2-5, dreamina-seedance-2-6-261215, wan3.0-video, etc.)',
         },
         image_url: {
           type: 'string',
           description: 'Optional first-frame public HTTPS image URL, data URL, or local file path (auto-read by the plugin) for image-to-video (i2v)',
         },
+        reference_videos: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional 1-3 public HTTPS video URLs (e.g. a previously generated MP4 URL) for reference-video editing on HappyWan / Wan 3.0 / Seedance 2.0/2.5 (public HTTPS URLs only; no local paths or base64)',
+        },
         duration: {
           type: 'number',
-          description: 'Video length in seconds, default 5',
+          description: 'Video length in seconds, default 5 (check sinogate_list_models for model limits, e.g. up to 45s for HappyWan, 30s for Wan 3.0)',
         },
         resolution: {
           type: 'string',
-          description: 'Resolution: 480P / 720P / 1080P, default 720P',
+          description: 'Resolution: 480P / 720P / 1080P / 4K (4K supported on models such as HappyWan-Prime / Seedance 2.6), default 720P',
         },
         ratio: {
           type: 'string',
-          description: 'Aspect ratio: 16:9 / 9:16 / 1:1 / 4:3 / 3:4 (omitted automatically for Seedance 2.5 i2v)',
+          description: 'Aspect ratio: 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / 21:9 (omitted automatically for Seedance 2.5 i2v)',
+        },
+        audio: {
+          type: 'boolean',
+          description: 'Optional: whether to generate synchronized audio (supported by HappyWan / Wan 3.0 / Seedance)',
         },
         wait: {
           type: 'boolean',
@@ -539,6 +548,18 @@ export function apply(ctx) {
         const imageUrl = await resolveImageInput(args.image_url, exec)
         if (imageUrl) {
           body.image_url = imageUrl
+        }
+        const rawRefVideos = Array.isArray(args.reference_videos)
+          ? args.reference_videos
+          : typeof args.reference_videos === 'string' && args.reference_videos.trim()
+            ? args.reference_videos.split(/[\s,]+/)
+            : []
+        const refVideos = rawRefVideos.map((v) => String(v || '').trim()).filter(Boolean)
+        if (refVideos.length > 0) {
+          body.reference_videos = refVideos
+        }
+        if (typeof args.audio === 'boolean') {
+          body.extra = { audio: args.audio }
         }
         const isSeedance25I2v = imageUrl && model.toLowerCase().includes('seedance-2-5')
         if (args.ratio && !isSeedance25I2v) {
