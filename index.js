@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { dirname, extname, join, resolve } from 'node:path'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
@@ -375,6 +375,19 @@ function alignImageExt(filePath, actualExt) {
   return filePath
 }
 
+function detectVideoMime(buf, filePath) {
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return 'video/webm'
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii').toLowerCase()
+    if (brand.startsWith('qt') || extname(filePath).toLowerCase() === '.mov') return 'video/quicktime'
+    return 'video/mp4'
+  }
+  const ext = extname(filePath).toLowerCase()
+  if (ext === '.webm') return 'video/webm'
+  if (ext === '.mov') return 'video/quicktime'
+  return 'video/mp4'
+}
+
 async function resolveImageInput(rawInput, exec) {
   const val = rawInput ? String(rawInput).trim() : ''
   if (!val) return ''
@@ -642,7 +655,7 @@ export function apply(ctx) {
         reference_videos: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional 1-3 public HTTPS video URLs (e.g. a previously generated MP4 URL) for reference-video editing on HappyWan / Wan 3.0 / Seedance 2.0/2.5 (public HTTPS URLs only; no local paths or base64)',
+          description: 'Optional 1-3 reference videos (public HTTPS URLs, or local MP4/MOV/WebM file paths up to 100 MB on sites with temporary upload enabled) for reference-video editing on HappyWan / Wan 3.0 / Seedance 2.0/2.5',
         },
         duration: {
           type: 'number',
@@ -703,15 +716,49 @@ export function apply(ctx) {
           body.ratio = String(args.ratio).trim()
         }
 
-        const created = await fetchJson(`${BASE_URL}/videos`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify(body),
-          signal: exec.signal,
-        })
+        const hasLocalRefVideo = refVideos.some((v) => !/^https?:\/\//i.test(v))
+        let created
+        if (hasLocalRefVideo) {
+          const form = new FormData()
+          form.append('model', body.model)
+          form.append('prompt', String(body.prompt || ''))
+          form.append('duration', String(body.duration))
+          form.append('resolution', body.resolution)
+          if (body.image_url) form.append('image_url', body.image_url)
+          if (body.ratio) form.append('ratio', body.ratio)
+          if (typeof args.audio === 'boolean') form.append('audio', String(args.audio))
+          for (const rv of refVideos) {
+            if (/^https?:\/\//i.test(rv)) {
+              form.append('reference_videos', rv)
+            } else {
+              const filePath = resolve(resolveWorkspaceDir(exec), rv)
+              const buf = await readFile(filePath)
+              if (buf.length > 100 * 1024 * 1024) {
+                throw new Error(`Local reference video exceeds 100MB limit: ${filePath}`)
+              }
+              const mime = detectVideoMime(buf, filePath)
+              form.append('reference_videos', new Blob([buf], { type: mime }), basename(filePath))
+            }
+          }
+          created = await fetchJson(`${BASE_URL}/videos`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: form,
+            signal: exec.signal,
+          })
+        } else {
+          created = await fetchJson(`${BASE_URL}/videos`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify(body),
+            signal: exec.signal,
+          })
+        }
 
         const shouldWait = args.wait !== false
         if (!shouldWait || !created?.id) {
