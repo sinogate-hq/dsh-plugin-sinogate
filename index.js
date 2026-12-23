@@ -339,16 +339,40 @@ function resolveWorkspaceDir(exec) {
   return process.cwd()
 }
 
+function detectImageExt(buf) {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg'
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png'
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp'
+  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'GIF8') return '.gif'
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return '.bmp'
+  return ''
+}
+
 function detectImageMime(buf, filePath) {
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
-  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png'
-  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
-  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp'
+  const extByMagic = detectImageExt(buf)
+  if (extByMagic === '.jpg') return 'image/jpeg'
+  if (extByMagic === '.png') return 'image/png'
+  if (extByMagic === '.webp') return 'image/webp'
+  if (extByMagic === '.gif') return 'image/gif'
+  if (extByMagic === '.bmp') return 'image/bmp'
   const ext = extname(filePath).toLowerCase()
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg'
   if (ext === '.webp') return 'image/webp'
+  if (ext === '.gif') return 'image/gif'
   if (ext === '.bmp') return 'image/bmp'
   return 'image/png'
+}
+
+function alignImageExt(filePath, actualExt) {
+  if (!actualExt) return filePath
+  const cur = extname(filePath).toLowerCase()
+  const normCur = cur === '.jpeg' ? '.jpg' : cur
+  if (normCur === actualExt) return filePath
+  if (!cur) return `${filePath}${actualExt}`
+  if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'].includes(cur)) {
+    return `${filePath.slice(0, -cur.length)}${actualExt}`
+  }
+  return filePath
 }
 
 async function resolveImageInput(rawInput, exec) {
@@ -364,8 +388,8 @@ async function resolveImageInput(rawInput, exec) {
   return `data:${mime};base64,${buf.toString('base64')}`
 }
 
-async function downloadToFile(url, savePath, signal, timeoutMs = 25_000) {
-  const target = resolve(String(savePath).trim())
+async function downloadToFile(url, savePath, signal, timeoutMs = 25_000, opts = {}) {
+  let target = resolve(String(savePath).trim())
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(new Error(`Download timed out (>${Math.round(timeoutMs / 1000)}s)`)), timeoutMs)
   const onAbort = () => controller.abort(signal.reason)
@@ -380,6 +404,9 @@ async function downloadToFile(url, savePath, signal, timeoutMs = 25_000) {
       throw new Error(`Download failed (HTTP ${res.status})`)
     }
     const buf = Buffer.from(await res.arrayBuffer())
+    if (opts.matchImageExt) {
+      target = alignImageExt(target, detectImageExt(buf))
+    }
     await mkdir(dirname(target), { recursive: true })
     await writeFile(target, buf)
     return { path: target, bytes: buf.length }
@@ -576,7 +603,7 @@ export function apply(ctx) {
               i === 0 && args.save_path && String(args.save_path).trim()
                 ? String(args.save_path).trim()
                 : join(wsDir, `sinogate_image_${stamp}${urls.length > 1 ? `_${i + 1}` : ''}.png`)
-            const saved = await downloadToFile(urls[i], target, exec.signal, 25_000)
+            const saved = await downloadToFile(urls[i], target, exec.signal, 25_000, { matchImageExt: true })
             savedPaths.push(saved.path)
           } catch {
             // keep URL output if local save fails
@@ -627,7 +654,7 @@ export function apply(ctx) {
         },
         ratio: {
           type: 'string',
-          description: 'Aspect ratio: 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / 21:9 (omitted automatically for Seedance 2.5 i2v)',
+          description: 'Aspect ratio: 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / 21:9 (Note: for Seedance 2.5/2.6 first-frame or first-last-frame i2v, output ratio always follows the first-frame image and this parameter is ignored)',
         },
         audio: {
           type: 'boolean',
