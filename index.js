@@ -1,13 +1,84 @@
 import { execFile } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { dirname, extname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 const execFileAsync = promisify(execFile)
+const require = createRequire(import.meta.url)
+const PKG_VERSION = (() => {
+  try {
+    return String(require('./package.json')?.version || '').trim()
+  } catch {
+    return ''
+  }
+})()
 
 const BASE_URL = (process.env.SINOGATE_BASE_URL || 'https://api.sinogate.ai/v1').replace(/\/+$/, '')
 const CATALOG_URL = (process.env.SINOGATE_CATALOG_URL || 'https://sinogate.ai/admin/models').replace(/\/+$/, '')
+const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000
+const UPDATE_CHECK_URLS = [
+  'https://registry.npmjs.org/@sinogate%2Fdsh-plugin/latest',
+]
+
+let lastUpdateCheckAt = 0
+let cachedLatestVersion = ''
+let notifiedVersion = ''
+let updateCheckInFlight = null
+
+function isNewerSemver(latest, current) {
+  if (!latest || !current) return false
+  const a = String(latest).split('.').map((n) => parseInt(n, 10) || 0)
+  const b = String(current).split('.').map((n) => parseInt(n, 10) || 0)
+  for (let i = 0; i < 3; i += 1) {
+    if ((a[i] || 0) > (b[i] || 0)) return true
+    if ((a[i] || 0) < (b[i] || 0)) return false
+  }
+  return false
+}
+
+function triggerUpdateCheck() {
+  if (!PKG_VERSION) return
+  if (updateCheckInFlight) return
+  if (Date.now() - lastUpdateCheckAt < UPDATE_CHECK_TTL_MS) return
+  lastUpdateCheckAt = Date.now()
+  updateCheckInFlight = (async () => {
+    for (const url of UPDATE_CHECK_URLS) {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 2500)
+      try {
+        const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: ctrl.signal })
+        if (!res.ok) continue
+        const data = await res.json()
+        const ver = typeof data?.version === 'string' ? data.version.trim() : ''
+        if (ver) {
+          cachedLatestVersion = ver
+          return
+        }
+      } catch {
+        // ignore network errors; never block tool execution
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+  })().finally(() => {
+    updateCheckInFlight = null
+  })
+}
+
+function withUpdateNotice(text) {
+  triggerUpdateCheck()
+  if (
+    cachedLatestVersion
+    && isNewerSemver(cachedLatestVersion, PKG_VERSION)
+    && notifiedVersion !== cachedLatestVersion
+  ) {
+    notifiedVersion = cachedLatestVersion
+    return `${text}\n\n---\nNote: SinoGate DSH plugin v${cachedLatestVersion} is available (current: v${PKG_VERSION}). Update it on the DSH Plugins page (or re-run the setup script at https://sinogate.ai/apps if pnpm is not installed).`
+  }
+  return text
+}
 
 function fmtNum(n) {
   const num = Number(n)
@@ -346,6 +417,7 @@ export const name = 'sinogate-tools'
 export const inject = ['tools']
 
 export function apply(ctx) {
+  triggerUpdateCheck()
   ctx.tools.register(
     defineTool({
       name: 'sinogate_list_models',
@@ -385,16 +457,18 @@ export function apply(ctx) {
         if (!filtered.length) {
           return q ? `No SinoGate models matched "${args.query}".` : 'No models returned.'
         }
-        return filtered
-          .map((m) => {
-            const cat = catalogById.get(m.id)
-            const mods = Array.isArray(m.modalities) ? m.modalities.join(', ') : 'chat'
-            const price = formatUsdPricing(cat)
-            const caps = formatCapabilitiesEn(cat)
-            const extras = [price ? `price: ${price}` : '', caps].filter(Boolean).join(' | ')
-            return `- ${m.id} (${m.display_name || m.id}) [${mods}]${extras ? ` — ${extras}` : ''}`
-          })
-          .join('\n')
+        return withUpdateNotice(
+          filtered
+            .map((m) => {
+              const cat = catalogById.get(m.id)
+              const mods = Array.isArray(m.modalities) ? m.modalities.join(', ') : 'chat'
+              const price = formatUsdPricing(cat)
+              const caps = formatCapabilitiesEn(cat)
+              const extras = [price ? `price: ${price}` : '', caps].filter(Boolean).join(' | ')
+              return `- ${m.id} (${m.display_name || m.id}) [${mods}]${extras ? ` — ${extras}` : ''}`
+            })
+            .join('\n'),
+        )
       },
     }),
   )
@@ -599,7 +673,7 @@ export function apply(ctx) {
             // fallback to URL-only output
           }
         }
-        return formatVideoResult(finalJob, savedFile, previewPath)
+        return withUpdateNotice(formatVideoResult(finalJob, savedFile, previewPath))
       },
     }),
   )
@@ -669,7 +743,7 @@ export function apply(ctx) {
         if (data.topup_url) {
           lines.push(`Top up: ${data.topup_url}`)
         }
-        return lines.join('\n')
+        return withUpdateNotice(lines.join('\n'))
       },
     }),
   )
