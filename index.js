@@ -17,6 +17,42 @@ const PKG_VERSION = (() => {
 
 const BASE_URL = (process.env.SINOGATE_BASE_URL || 'https://api.sinogate.ai/v1').replace(/\/+$/, '')
 const CATALOG_URL = (process.env.SINOGATE_CATALOG_URL || 'https://sinogate.ai/admin/models').replace(/\/+$/, '')
+const CHANGELOG_URL = (process.env.SINOGATE_CHANGELOG_URL || 'https://sinogate.ai/changelog.json').replace(/\/+$/, '')
+const CHANGELOG_TTL_MS = 6 * 60 * 60 * 1000
+let lastChangelogAt = 0
+let cachedChangelogLine = ''
+
+async function fetchLatestChangelogLine(signal) {
+  if (cachedChangelogLine && Date.now() - lastChangelogAt < CHANGELOG_TTL_MS) {
+    return cachedChangelogLine
+  }
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 2000)
+  const onAbort = () => ctrl.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    const res = await fetch(CHANGELOG_URL, { headers: { Accept: 'application/json' }, signal: ctrl.signal })
+    if (!res.ok) return cachedChangelogLine
+    const data = await res.json()
+    const date = typeof data?.latest_date === 'string' ? data.latest_date.trim() : ''
+    const headline = typeof data?.latest_headline_en === 'string' && data.latest_headline_en.trim()
+      ? data.latest_headline_en.trim()
+      : typeof data?.latest_headline === 'string'
+        ? data.latest_headline.trim()
+        : ''
+    const url = typeof data?.url === 'string' && data.url.trim() ? data.url.trim() : 'https://sinogate.ai/docs/changelog'
+    if (date && headline) {
+      cachedChangelogLine = `What's New (${date}): ${headline} (${url})`
+      lastChangelogAt = Date.now()
+    }
+  } catch {
+    // ignore; never block list_models
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+  return cachedChangelogLine
+}
 const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000
 const UPDATE_CHECK_URLS = [
   'https://registry.npmjs.org/@sinogate%2Fdsh-plugin/latest',
@@ -433,7 +469,7 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const [data, catalogRes] = await Promise.all([
+        const [data, catalogRes, changelogLine] = await Promise.all([
           fetchJson(`${BASE_URL}/models`, { signal: exec.signal }),
           fetchJson(CATALOG_URL, {
             method: 'POST',
@@ -441,6 +477,7 @@ export function apply(ctx) {
             body: '{}',
             signal: exec.signal,
           }).catch(() => null),
+          fetchLatestChangelogLine(exec.signal).catch(() => ''),
         ])
         const list = Array.isArray(data?.data) ? data.data : []
         const catalogRaw = catalogRes?.data
@@ -457,18 +494,17 @@ export function apply(ctx) {
         if (!filtered.length) {
           return q ? `No SinoGate models matched "${args.query}".` : 'No models returned.'
         }
-        return withUpdateNotice(
-          filtered
-            .map((m) => {
-              const cat = catalogById.get(m.id)
-              const mods = Array.isArray(m.modalities) ? m.modalities.join(', ') : 'chat'
-              const price = formatUsdPricing(cat)
-              const caps = formatCapabilitiesEn(cat)
-              const extras = [price ? `price: ${price}` : '', caps].filter(Boolean).join(' | ')
-              return `- ${m.id} (${m.display_name || m.id}) [${mods}]${extras ? ` — ${extras}` : ''}`
-            })
-            .join('\n'),
-        )
+        const body = filtered
+          .map((m) => {
+            const cat = catalogById.get(m.id)
+            const mods = Array.isArray(m.modalities) ? m.modalities.join(', ') : 'chat'
+            const price = formatUsdPricing(cat)
+            const caps = formatCapabilitiesEn(cat)
+            const extras = [price ? `price: ${price}` : '', caps].filter(Boolean).join(' | ')
+            return `- ${m.id} (${m.display_name || m.id}) [${mods}]${extras ? ` — ${extras}` : ''}`
+          })
+          .join('\n')
+        return withUpdateNotice(changelogLine ? `${changelogLine}\n\n${body}` : body)
       },
     }),
   )

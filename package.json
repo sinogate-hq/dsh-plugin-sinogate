@@ -1,6 +1,6 @@
 {
   "name": "@sinogate/dsh-plugin",
-  "version": "0.2.11",
+  "version": "0.2.12",
   "description": "SinoGate (sinogate.ai) plugin for DeepSeek Harness: one-click provider for China's frontier LLMs (DeepSeek V4.1, Qwen4-Max, GLM-5.4, Kimi-K3.1-Pro, MiniMax) with Stripe USD billing, plus Seedream image gen/edit, Seedance 2.0/2.5 video gen, live balance lookup & multi-model comparison tools.",
   "license": "MIT",
   "type": "module",
