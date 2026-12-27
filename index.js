@@ -357,7 +357,7 @@ function formatUsageLine(usage) {
 
 async function persistVideoArtifacts(job, savePathRaw, wsDir, wantGrid, signal) {
   if (job?.status !== 'succeeded' || !job?.url) {
-    return { savedFile: null, previewPath: null, gridPath: null }
+    return { savedFile: null, previewPath: null, gridPath: null, saveError: null }
   }
   const defaultName = `sinogate_${job.id || Date.now()}.mp4`
   const target = await resolveSafeSavePath(savePathRaw, wsDir, defaultName, { strictWorkspace: STRICT_WORKSPACE })
@@ -365,14 +365,19 @@ async function persistVideoArtifacts(job, savePathRaw, wsDir, wantGrid, signal) 
     const savedFile = await downloadWithFallback([job.url, job.upstream_url], target, signal, 60_000)
     const previewPath = await tryExtractVideoPreview(savedFile.path, signal)
     const gridPath = wantGrid !== false ? await tryExtractVideoGrid(savedFile.path, signal) : null
-    return { savedFile, previewPath, gridPath }
-  } catch {
-    return { savedFile: null, previewPath: null, gridPath: null }
+    return { savedFile, previewPath, gridPath, saveError: null }
+  } catch (err) {
+    return {
+      savedFile: null,
+      previewPath: null,
+      gridPath: null,
+      saveError: err instanceof Error ? err.message : String(err),
+    }
   }
 }
 
 function formatVideoResult(job, artifacts = {}, anchorFramePath = null) {
-  const { savedFile = null, previewPath = null, gridPath = null } = artifacts || {}
+  const { savedFile = null, previewPath = null, gridPath = null, saveError = null } = artifacts || {}
   const status = job?.status || 'unknown'
   const lines = [
     `Job ID: ${job?.id || '-'}`,
@@ -396,8 +401,18 @@ function formatVideoResult(job, artifacts = {}, anchorFramePath = null) {
       if (previewPath) {
         lines.push(`Local preview frame: ${previewPath}`)
       }
-      lines.push('Note: Video was saved directly to the workspace. Inspect the 2x2 grid image to verify motion/style, then present the MP4 without running shell download commands.')
+      const inlineVisual = gridPath || previewPath
+      if (inlineVisual) {
+        lines.push(
+          `Note: Video was saved directly to the workspace. Inspect the 2x2 grid image to verify motion/style, embed it inline in your reply with Markdown image syntax \`![2x2 Verification Grid](<${inlineVisual}>)\` (include the leading !), and present the MP4 via present files without running shell download commands.`,
+        )
+      } else {
+        lines.push('Note: Video was saved directly to the workspace. Present the MP4 via present files without running shell download commands.')
+      }
     } else {
+      if (saveError) {
+        lines.push(`Local auto-save failed: ${saveError}`)
+      }
       lines.push('Note: Temporary URL is valid for ~24 hours. Share it directly without running shell download commands.')
     }
   }
@@ -666,6 +681,8 @@ export function apply(ctx) {
         }
         const label = hasRef ? `Edited image (${resolvedRefs.length} reference(s))` : 'Generated image'
         const savedPaths = []
+        const savedFilePaths = []
+        const saveErrors = []
         const wsDir = resolveWorkspaceDir(exec)
         const stamp = Date.now()
         for (let i = 0; i < items.length; i += 1) {
@@ -684,9 +701,10 @@ export function apply(ctx) {
               45_000,
               { matchImageExt: true },
             )
+            savedFilePaths.push(saved.path)
             savedPaths.push(saved.usedFallback ? `${saved.path} (via upstream_url fallback)` : saved.path)
-          } catch {
-            // keep URL output if local save fails
+          } catch (err) {
+            saveErrors.push(err instanceof Error ? err.message : String(err))
           }
         }
         const urlLines = items.map((it, i) =>
@@ -697,7 +715,11 @@ export function apply(ctx) {
         const lines = [`${label} (${model}):`, ...urlLines]
         if (savedPaths.length) {
           lines.push('', 'Saved locally:', ...savedPaths.map((p) => `- ${p}`))
-          lines.push('Note: Images were saved directly by the plugin. Use present files to display them without running shell commands.')
+          lines.push(
+            `Note: Images were saved directly by the plugin. Embed the image inline in your final reply using Markdown image syntax \`![Generated Image](<${savedFilePaths[0]}>)\` (do not omit the leading !), and attach the full-res file via present files without running shell download commands.`,
+          )
+        } else if (saveErrors.length) {
+          lines.push('', `Local auto-save failed: ${saveErrors.join('; ')} (use the URL above directly)`)
         }
         return withUpdateNotice(lines.join('\n'))
       },
@@ -816,6 +838,7 @@ export function apply(ctx) {
             try {
               const finalJob = await pollImageJobUntilDone(apiKey, s.job.id, waitSec, exec.signal)
               let savedPath = ''
+              let saveError = ''
               const firstItem = Array.isArray(finalJob?.data) && finalJob.data[0] ? finalJob.data[0] : null
               const primaryUrl = firstItem?.url || finalJob?.url
               const fallbackUrl = firstItem?.upstream_url || finalJob?.upstream_url
@@ -831,13 +854,13 @@ export function apply(ctx) {
                     matchImageExt: true,
                   })
                   savedPath = saved.path
-                } catch {
-                  // keep URL output
+                } catch (err) {
+                  saveError = err instanceof Error ? err.message : String(err)
                 }
               }
-              return { ...s, finalJob, savedPath }
+              return { ...s, finalJob, savedPath, saveError }
             } catch (err) {
-              return { ...s, finalJob: null, savedPath: '', error: err instanceof Error ? err.message : String(err) }
+              return { ...s, finalJob: null, savedPath: '', saveError: '', error: err instanceof Error ? err.message : String(err) }
             }
           }),
         )
@@ -860,8 +883,9 @@ export function apply(ctx) {
           const st = f.finalJob?.status || (f.error ? 'failed' : 'unknown')
           const url = f.finalJob?.url || f.finalJob?.data?.[0]?.url || ''
           if (st === 'succeeded') {
+            const errSuffix = !f.savedPath && f.saveError ? ` (local save failed: ${f.saveError})` : ''
             lines.push(
-              `${f.idx + 1}. [succeeded] ${f.savedPath || url}${f.savedPath && url ? `\n   URL: ${url}` : ''}`,
+              `${f.idx + 1}. [succeeded] ${f.savedPath || url}${errSuffix}${f.savedPath && url ? `\n   URL: ${url}` : ''}`,
             )
           } else {
             const errMsg = f.error || f.finalJob?.error?.message || f.finalJob?.error?.code || st
@@ -870,7 +894,14 @@ export function apply(ctx) {
         }
         if (gridPath) {
           lines.push('', `Contact-sheet grid preview: ${gridPath}`)
-          lines.push('Note: Inspect the contact sheet first to select the best candidate, then present the full-res file.')
+          lines.push(
+            `Note: Inspect the contact sheet first, embed it inline in your reply with Markdown image syntax \`![Contact Sheet Preview](<${gridPath}>)\` (include the leading !), and attach the full-res files via present files.`,
+          )
+        } else if (savedImages.length) {
+          lines.push(
+            '',
+            `Note: Embed the saved image inline in your reply with Markdown image syntax \`![Generated Image](<${savedImages[0]}>)\` (include the leading !), and attach the full-res file via present files.`,
+          )
         }
         return withUpdateNotice(lines.join('\n'))
       },
