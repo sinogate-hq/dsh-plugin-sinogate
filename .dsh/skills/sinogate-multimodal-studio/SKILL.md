@@ -7,6 +7,8 @@ description: Use the SinoGate (sinogate.ai) DeepSeek Harness plugin for cross-mo
 
 This Agent Skill is bundled natively with `@sinogate/dsh-plugin` so agents use SinoGate's 8 tools safely, cost-effectively, and with deterministic local verification.
 
+- **When no API key is configured yet**: `sinogate_list_models` works without a key; if any tool returns the 3-step onboarding guide, always show the exact clickable link (`https://sinogate.ai/app/keys?utm_source=dsh`) and the `$0.10` welcome credit note verbatim to the user without omitting the URL.
+
 ## 1. Cross-Model Consultation & Vision Plug-In (`sinogate_ask_model`)
 
 - Keep your primary chat on fast, high-cache `deepseek-v4-1-flash-261214` (or text-only `deepseek-v4-pro-ga-260813`) and call `sinogate_ask_model` whenever you need a second opinion or need to **inspect local screenshots, UI designs, PDF renders, or 2x2 video grids**.

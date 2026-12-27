@@ -2,6 +2,8 @@
 
 Official [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) plugin for **SinoGate ([sinogate.ai](https://sinogate.ai))**.
 
+> **Quick Start**: [Get your SinoGate API Key ($0.10 free welcome credit · top up from $1 via Stripe or 0%-fee USDT/USDC)](https://sinogate.ai/app/keys?utm_source=dsh) → paste into DSH **Settings → Models → SinoGate** to unlock all frontier models & 8 tools.
+
 Adds a dedicated **SinoGate** provider card to DeepSeek Harness plus **8 multimodal / multi-model studio tools** and a **bundled native Agent Skill (`sinogate-multimodal-studio`)**:
 
 - **One key for China's frontier LLMs**: Pre-configured with `DeepSeek-V4.1-Flash-1214`, `DeepSeek-V4.1-Flash Economy`, `DeepSeek-V4-Pro`, `Qwen4-Max`, `Qwen3.8-Max`, `Qwen3.6-Flash`, `GLM-5.4`, `Kimi-K3.1-Pro`, and `MiniMax-M3`—with native multimodal vision input enabled.
