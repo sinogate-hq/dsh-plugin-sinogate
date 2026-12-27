@@ -1,11 +1,22 @@
-import { execFile } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { basename, dirname, extname, join, resolve } from 'node:path'
-import { promisify } from 'node:util'
+import { basename, join, resolve } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import {
+  detectVideoMime,
+  downloadWithFallback,
+  extractVideoLastFrame,
+  makeIdempotencyKey,
+  normalizeImageInputs,
+  parseIdList,
+  resolveImageInput,
+  resolveSafeSavePath,
+  resolveWorkspaceDir,
+  tryCreateImageGrid,
+  tryExtractVideoGrid,
+  tryExtractVideoPreview,
+} from './lib/media.js'
 
-const execFileAsync = promisify(execFile)
 const require = createRequire(import.meta.url)
 const PKG_VERSION = (() => {
   try {
@@ -18,6 +29,7 @@ const PKG_VERSION = (() => {
 const BASE_URL = (process.env.SINOGATE_BASE_URL || 'https://api.sinogate.ai/v1').replace(/\/+$/, '')
 const CATALOG_URL = (process.env.SINOGATE_CATALOG_URL || 'https://sinogate.ai/admin/models').replace(/\/+$/, '')
 const CHANGELOG_URL = (process.env.SINOGATE_CHANGELOG_URL || 'https://sinogate.ai/changelog.json').replace(/\/+$/, '')
+const STRICT_WORKSPACE = /^(1|true|yes)$/i.test(String(process.env.SINOGATE_STRICT_WORKSPACE || ''))
 const CHANGELOG_TTL_MS = 6 * 60 * 60 * 1000
 let lastChangelogAt = 0
 let cachedChangelogLine = ''
@@ -53,6 +65,7 @@ async function fetchLatestChangelogLine(signal) {
   }
   return cachedChangelogLine
 }
+
 const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000
 const UPDATE_CHECK_URLS = [
   'https://registry.npmjs.org/@sinogate%2Fdsh-plugin/latest',
@@ -278,7 +291,7 @@ async function requireApiKey(ctx) {
   const apiKey = await resolveApiKey(ctx)
   if (!apiKey) {
     throw new Error(
-      'Missing SinoGate API key: save your sk-sg-... key in DSH Settings -> Models -> SinoGate, or set SINOGATE_API_KEY.',
+      'Missing SinoGate API key: save your sk-sg-... key in DSH Settings -> Models -> SinoGate (get one at https://sinogate.ai/app/keys — supports Stripe & 0%-fee USDT/USDC top-ups from $1), or set SINOGATE_API_KEY.',
     )
   }
   return apiKey
@@ -301,165 +314,82 @@ async function fetchJson(url, options = {}) {
 }
 
 function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
-      reject(signal.reason || new Error('Aborted'))
+      rejectPromise(signal.reason || new Error('Aborted'))
       return
     }
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort)
-      resolve()
+      resolvePromise()
     }, ms)
     function onAbort() {
       clearTimeout(timer)
-      reject(signal.reason || new Error('Aborted'))
+      rejectPromise(signal.reason || new Error('Aborted'))
     }
     signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
-function isTerminalVideoStatus(status) {
+function isTerminalStatus(status) {
   return ['succeeded', 'failed', 'expired', 'cancelled'].includes(String(status || '').toLowerCase())
 }
 
-function resolveWorkspaceDir(exec) {
-  const candidates = [
-    exec?.cwd,
-    exec?.workspaceDir,
-    exec?.workspaceRoot,
-    exec?.session?.cwd,
-    exec?.session?.workspaceDir,
-    process.cwd(),
-  ]
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim()) {
-      return c.trim()
-    }
+function formatUsageLine(usage) {
+  if (!usage || typeof usage !== 'object') return ''
+  const parts = []
+  if (usage.prompt_tokens != null) parts.push(`in ${usage.prompt_tokens}`)
+  if (usage.completion_tokens != null) parts.push(`out ${usage.completion_tokens}`)
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens
+  if (cached != null && Number(cached) > 0) parts.push(`cached ${cached}`)
+  if (!parts.length) return ''
+  return `Tokens: ${parts.join(' / ')}`
+}
+
+async function persistVideoArtifacts(job, savePathRaw, wsDir, wantGrid, signal) {
+  if (job?.status !== 'succeeded' || !job?.url) {
+    return { savedFile: null, previewPath: null, gridPath: null }
   }
-  return process.cwd()
-}
-
-function detectImageExt(buf) {
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg'
-  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png'
-  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp'
-  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'GIF8') return '.gif'
-  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return '.bmp'
-  return ''
-}
-
-function detectImageMime(buf, filePath) {
-  const extByMagic = detectImageExt(buf)
-  if (extByMagic === '.jpg') return 'image/jpeg'
-  if (extByMagic === '.png') return 'image/png'
-  if (extByMagic === '.webp') return 'image/webp'
-  if (extByMagic === '.gif') return 'image/gif'
-  if (extByMagic === '.bmp') return 'image/bmp'
-  const ext = extname(filePath).toLowerCase()
-  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg'
-  if (ext === '.webp') return 'image/webp'
-  if (ext === '.gif') return 'image/gif'
-  if (ext === '.bmp') return 'image/bmp'
-  return 'image/png'
-}
-
-function alignImageExt(filePath, actualExt) {
-  if (!actualExt) return filePath
-  const cur = extname(filePath).toLowerCase()
-  const normCur = cur === '.jpeg' ? '.jpg' : cur
-  if (normCur === actualExt) return filePath
-  if (!cur) return `${filePath}${actualExt}`
-  if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'].includes(cur)) {
-    return `${filePath.slice(0, -cur.length)}${actualExt}`
-  }
-  return filePath
-}
-
-function detectVideoMime(buf, filePath) {
-  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return 'video/webm'
-  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
-    const brand = buf.subarray(8, 12).toString('ascii').toLowerCase()
-    if (brand.startsWith('qt') || extname(filePath).toLowerCase() === '.mov') return 'video/quicktime'
-    return 'video/mp4'
-  }
-  const ext = extname(filePath).toLowerCase()
-  if (ext === '.webm') return 'video/webm'
-  if (ext === '.mov') return 'video/quicktime'
-  return 'video/mp4'
-}
-
-async function resolveImageInput(rawInput, exec) {
-  const val = rawInput ? String(rawInput).trim() : ''
-  if (!val) return ''
-  if (/^(https?:\/\/|data:)/i.test(val)) return val
-  const filePath = resolve(resolveWorkspaceDir(exec), val)
-  const buf = await readFile(filePath)
-  if (buf.length > 20 * 1024 * 1024) {
-    throw new Error(`Local reference image exceeds 20MB limit: ${filePath}`)
-  }
-  const mime = detectImageMime(buf, filePath)
-  return `data:${mime};base64,${buf.toString('base64')}`
-}
-
-async function downloadToFile(url, savePath, signal, timeoutMs = 25_000, opts = {}) {
-  let target = resolve(String(savePath).trim())
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new Error(`Download timed out (>${Math.round(timeoutMs / 1000)}s)`)), timeoutMs)
-  const onAbort = () => controller.abort(signal.reason)
-  if (signal?.aborted) {
-    clearTimeout(timer)
-    throw signal.reason || new Error('Aborted')
-  }
-  signal?.addEventListener('abort', onAbort, { once: true })
+  const defaultName = `sinogate_${job.id || Date.now()}.mp4`
+  const target = await resolveSafeSavePath(savePathRaw, wsDir, defaultName, { strictWorkspace: STRICT_WORKSPACE })
   try {
-    const res = await fetch(url, { signal: controller.signal })
-    if (!res.ok) {
-      throw new Error(`Download failed (HTTP ${res.status})`)
-    }
-    const buf = Buffer.from(await res.arrayBuffer())
-    if (opts.matchImageExt) {
-      target = alignImageExt(target, detectImageExt(buf))
-    }
-    await mkdir(dirname(target), { recursive: true })
-    await writeFile(target, buf)
-    return { path: target, bytes: buf.length }
-  } finally {
-    clearTimeout(timer)
-    signal?.removeEventListener('abort', onAbort)
-  }
-}
-
-async function tryExtractVideoPreview(videoPath) {
-  const previewPath = videoPath.replace(/\.mp4$/i, '_preview.jpg')
-  if (previewPath === videoPath) return null
-  try {
-    await execFileAsync('ffmpeg', ['-y', '-ss', '00:00:01.5', '-i', videoPath, '-frames:v', '1', '-q:v', '2', previewPath], {
-      timeout: 15000,
-      windowsHide: true,
-    })
-    return previewPath
+    const savedFile = await downloadWithFallback([job.url, job.upstream_url], target, signal, 60_000)
+    const previewPath = await tryExtractVideoPreview(savedFile.path, signal)
+    const gridPath = wantGrid !== false ? await tryExtractVideoGrid(savedFile.path, signal) : null
+    return { savedFile, previewPath, gridPath }
   } catch {
-    return null
+    return { savedFile: null, previewPath: null, gridPath: null }
   }
 }
 
-function formatVideoResult(job, savedFile = null, previewPath = null) {
+function formatVideoResult(job, artifacts = {}, anchorFramePath = null) {
+  const { savedFile = null, previewPath = null, gridPath = null } = artifacts || {}
   const status = job?.status || 'unknown'
   const lines = [
     `Job ID: ${job?.id || '-'}`,
     `Model: ${job?.model || '-'}`,
     `Status: ${status}`,
   ]
+  if (anchorFramePath) {
+    lines.push(`Continuation anchor frame (from previous clip): ${anchorFramePath}`)
+  }
   if (status === 'succeeded' && job?.url) {
     lines.push(`MP4 URL: ${job.url}`)
+    if (job.upstream_url && job.upstream_url !== job.url) {
+      lines.push(`Upstream URL: ${job.upstream_url}`)
+    }
     if (savedFile) {
-      lines.push(`Local MP4: ${savedFile.path} (${(savedFile.bytes / 1024 / 1024).toFixed(2)} MB)`)
+      const fbNote = savedFile.usedFallback ? ' (via upstream_url fallback)' : ''
+      lines.push(`Local MP4: ${savedFile.path} (${(savedFile.bytes / 1024 / 1024).toFixed(2)} MB)${fbNote}`)
+      if (gridPath) {
+        lines.push(`Local 2x2 verification grid: ${gridPath}`)
+      }
       if (previewPath) {
         lines.push(`Local preview frame: ${previewPath}`)
       }
-      lines.push('Note: The video was saved directly to the workspace by the plugin. Use present files to display the local MP4 (and preview frame if present) to the user without running shell download commands.')
+      lines.push('Note: Video was saved directly to the workspace. Inspect the 2x2 grid image to verify motion/style, then present the MP4 without running shell download commands.')
     } else {
-      lines.push('Note: Temporary upstream URL (~24h expiry). Present this URL directly to the user without running shell download commands.')
+      lines.push('Note: Temporary URL is valid for ~24 hours. Share it directly without running shell download commands.')
     }
   }
   if (job?.cost != null) {
@@ -479,9 +409,25 @@ async function pollVideoUntilDone(apiKey, id, maxWaitSec, signal) {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal,
   })
-  while (!isTerminalVideoStatus(latest?.status) && Date.now() < deadline) {
+  while (!isTerminalStatus(latest?.status) && Date.now() < deadline) {
     await sleep(5000, signal)
     latest = await fetchJson(`${BASE_URL}/videos/${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal,
+    })
+  }
+  return latest
+}
+
+async function pollImageJobUntilDone(apiKey, id, maxWaitSec, signal) {
+  const deadline = Date.now() + Math.max(0, maxWaitSec) * 1000
+  let latest = await fetchJson(`${BASE_URL}/images/jobs/${encodeURIComponent(id)}`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+    signal,
+  })
+  while (!isTerminalStatus(latest?.status) && Date.now() < deadline) {
+    await sleep(3000, signal)
+    latest = await fetchJson(`${BASE_URL}/images/jobs/${encodeURIComponent(id)}`, {
       headers: { Authorization: `Bearer ${apiKey}` },
       signal,
     })
@@ -494,10 +440,11 @@ export const inject = ['tools']
 
 export function apply(ctx) {
   triggerUpdateCheck()
+
   ctx.tools.register(
     defineTool({
       name: 'sinogate_list_models',
-      description: 'List all currently live chat, image, and video models available on SinoGate (sinogate.ai) with live public USD pricing and video/image options, optionally filtered by keyword.',
+      description: 'List all live models on SinoGate (sinogate.ai) with IDs, modalities, live USD pricing, and video/image parameter specs. Supports keyword filtering (e.g. deepseek, qwen, glm, kimi, seedream, seedance, wan, video, image).',
       parameters: {
         query: {
           type: 'string',
@@ -532,7 +479,7 @@ export function apply(ctx) {
             )
           : list
         if (!filtered.length) {
-          return q ? `No SinoGate models matched "${args.query}".` : 'No models returned.'
+          return q ? `No models matched "${args.query}".` : 'No models returned.'
         }
         const body = filtered
           .map((m) => {
@@ -551,30 +498,31 @@ export function apply(ctx) {
 
   ctx.tools.register(
     defineTool({
-      name: 'sinogate_generate_image',
+      name: 'sinogate_ask_model',
       description:
-        'Generate or edit an image via SinoGate (defaults to dola-seedream-5-5-261028) and return the image URL. Pass image_url for reference-image editing. Requires SINOGATE_API_KEY.',
+        'Consult another frontier LLM on SinoGate (e.g. qwen4-max, glm-5.4, kimi-k3.1-pro, deepseek-v4-pro-ga-260813) without switching your active chat model. Supports local image_paths (auto magic-byte validated & base64-encoded), giving text-only models instant vision capabilities. Requires SINOGATE_API_KEY.',
       parameters: {
         prompt: {
           type: 'string',
           required: true,
-          description: 'Image generation or editing prompt',
+          description: 'Question, review instruction, or visual analysis prompt for the target model',
         },
         model: {
           type: 'string',
-          description: 'Model ID, defaults to dola-seedream-5-5-261028 (also supports qwen-image-3.0, wan2.7-image, etc.)',
+          description: 'Target model ID, defaults to qwen4-max (strong at both reasoning & multimodal vision; also supports glm-5.4, kimi-k3.1-pro, deepseek-v4-pro-ga-260813, etc.)',
         },
-        size: {
+        system: {
           type: 'string',
-          description: 'Optional resolution, e.g. 1024x1024, 2K, 1920x1080',
+          description: 'Optional system prompt to set role or output format',
         },
-        image_url: {
-          type: 'string',
-          description: 'Optional public HTTPS image URL, base64 data URL, or local file path (auto-read by the plugin) for reference-image editing',
+        image_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional 1–4 local image paths, HTTPS URLs, or data URLs (great for screenshots, UI mockups, or 2x2 video verification grids)',
         },
-        save_path: {
-          type: 'string',
-          description: 'Optional custom local save path; defaults to auto-saving in the current workspace directory',
+        max_tokens: {
+          type: 'number',
+          description: 'Optional max output tokens (e.g. 4096)',
         },
       },
       output: {
@@ -583,17 +531,36 @@ export function apply(ctx) {
       },
       async execute(args, exec) {
         const apiKey = await requireApiKey(ctx)
-        const model = args.model || 'dola-seedream-5-5-261028'
-        const resolvedRef = await resolveImageInput(args.image_url, exec)
-        const hasRef = Boolean(resolvedRef)
-        const body = {
-          model,
-          prompt: args.prompt,
+        const model = String(args.model || 'qwen4-max').trim()
+        const rawImgs = normalizeImageInputs(null, args.image_paths, 4)
+        const resolvedImgs = []
+        for (const item of rawImgs) {
+          const encoded = await resolveImageInput(item, exec)
+          if (encoded) resolvedImgs.push(encoded)
         }
-        if (args.size) body.size = args.size
-        if (hasRef) body.image = resolvedRef
-        const endpoint = hasRef ? `${BASE_URL}/images/edits` : `${BASE_URL}/images/generations`
-        const data = await fetchJson(endpoint, {
+
+        const messages = []
+        if (args.system && String(args.system).trim()) {
+          messages.push({ role: 'system', content: String(args.system).trim() })
+        }
+        if (resolvedImgs.length > 0) {
+          messages.push({
+            role: 'user',
+            content: [
+              { type: 'text', text: String(args.prompt || '') },
+              ...resolvedImgs.map((url) => ({ type: 'image_url', image_url: { url } })),
+            ],
+          })
+        } else {
+          messages.push({ role: 'user', content: String(args.prompt || '') })
+        }
+
+        const body = { model, messages }
+        if (Number(args.max_tokens) > 0) {
+          body.max_tokens = Math.min(32768, Math.round(Number(args.max_tokens)))
+        }
+        const started = Date.now()
+        const data = await fetchJson(`${BASE_URL}/chat/completions`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -602,84 +569,47 @@ export function apply(ctx) {
           body: JSON.stringify(body),
           signal: exec.signal,
         })
-        const urls = (data?.data || []).map((item) => item.url).filter(Boolean)
-        if (!urls.length) {
-          return JSON.stringify(data)
-        }
-        const label = hasRef ? 'Edited image' : 'Generated image'
-        const savedPaths = []
-        const wsDir = resolveWorkspaceDir(exec)
-        const stamp = Date.now()
-        for (let i = 0; i < urls.length; i++) {
-          try {
-            const target =
-              i === 0 && args.save_path && String(args.save_path).trim()
-                ? String(args.save_path).trim()
-                : join(wsDir, `sinogate_image_${stamp}${urls.length > 1 ? `_${i + 1}` : ''}.png`)
-            const saved = await downloadToFile(urls[i], target, exec.signal, 25_000, { matchImageExt: true })
-            savedPaths.push(saved.path)
-          } catch {
-            // keep URL output if local save fails
-          }
-        }
-        const lines = [`${label} (${model}):`, ...urls.map((u, i) => `${i + 1}. ${u}`)]
-        if (savedPaths.length) {
-          lines.push('', 'Saved locally:', ...savedPaths.map((p) => `- ${p}`))
-          lines.push('Note: Images were saved directly by the plugin. Use present files to display them to the user without running shell commands.')
-        }
-        return lines.join('\n')
+        const elapsed = Date.now() - started
+        const msg = data?.choices?.[0]?.message || {}
+        const content = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '')
+        const usageLine = formatUsageLine(data?.usage)
+        const meta = [`Model: ${model}`, `Latency: ${elapsed}ms`, usageLine].filter(Boolean).join(' | ')
+        return withUpdateNotice(`[${meta}]\n\n${content}`)
       },
     }),
   )
 
   ctx.tools.register(
     defineTool({
-      name: 'sinogate_generate_video',
+      name: 'sinogate_generate_image',
       description:
-        'Generate or edit a video clip via SinoGate (Seedance 2.0 / 2.5 / 2.6, Wan 3.0, HappyWan, etc.) with text-to-video, image-to-video, or reference-video editing. Waits for completion by default and returns the MP4 URL. Requires SINOGATE_API_KEY.',
+        'Generate or edit an image via SinoGate (defaults to dola-seedream-5-5-261028) and auto-save locally. Supports single image_url or multi-reference image_urls (2–6 images), Idempotency-Key retry protection, and automatic upstream_url download fallback. Requires SINOGATE_API_KEY.',
       parameters: {
         prompt: {
           type: 'string',
           required: true,
-          description: 'Video scene, motion, or edit instruction (when using reference_videos, refer to them as "Video 1" / "视频1")',
+          description: 'Image generation or editing prompt (for multi-reference edits, refer to inputs as "Image 1", "Image 2", etc.)',
         },
         model: {
           type: 'string',
-          description:
-            'Video model ID, defaults to dreamina-seedance-2-0-fast-260128 (also supports happywan, happywan-prime, doubao-seedance-2-5-flash, doubao-seedance-2-5, dreamina-seedance-2-6-261215, wan3.0-video, etc.)',
+          description: 'Model ID, defaults to dola-seedream-5-5-261028 (also supports dola-seedream-5-0-flash-260915, qwen-image-3.0, wan2.7-image, etc.)',
+        },
+        size: {
+          type: 'string',
+          description: 'Optional resolution, e.g. 1024x1024, 2K, 1920x1080',
         },
         image_url: {
           type: 'string',
-          description: 'Optional first-frame public HTTPS image URL, data URL, or local file path (auto-read by the plugin) for image-to-video (i2v)',
+          description: 'Optional single reference image (public HTTPS URL, data URL, or local file path auto-read by the plugin)',
         },
-        reference_videos: {
+        image_urls: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional 1-3 reference videos (public HTTPS URLs, or local MP4/MOV/WebM file paths up to 100 MB on sites with temporary upload enabled) for reference-video editing on HappyWan / Wan 3.0 / Seedance 2.0/2.5',
-        },
-        duration: {
-          type: 'number',
-          description: 'Video length in seconds, default 5 (check sinogate_list_models for model limits, e.g. up to 45s for HappyWan, 30s for Wan 3.0)',
-        },
-        resolution: {
-          type: 'string',
-          description: 'Resolution: 480P / 720P / 1080P / 4K (4K supported on models such as HappyWan-Prime / Seedance 2.6), default 720P',
-        },
-        ratio: {
-          type: 'string',
-          description: 'Aspect ratio: 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / 21:9 (Note: for Seedance 2.5/2.6 first-frame or first-last-frame i2v, output ratio always follows the first-frame image and this parameter is ignored)',
-        },
-        audio: {
-          type: 'boolean',
-          description: 'Optional: whether to generate synchronized audio (supported by HappyWan / Wan 3.0 / Seedance)',
-        },
-        wait: {
-          type: 'boolean',
-          description: 'Wait up to 180s for the MP4 to finish (default true)',
+          description: 'Optional 2–6 reference images (local paths or HTTPS URLs) for character consistency + scene blending or product compositing',
         },
         save_path: {
           type: 'string',
-          description: 'Optional custom local MP4 save path; defaults to auto-saving in the current workspace directory with a preview frame, avoiding shell sandbox prompts',
+          description: 'Optional custom local save path (relative paths must stay inside the workspace); defaults to auto-saving in the workspace',
         },
       },
       output: {
@@ -688,14 +618,334 @@ export function apply(ctx) {
       },
       async execute(args, exec) {
         const apiKey = await requireApiKey(ctx)
-        const model = (args.model || 'dreamina-seedance-2-0-fast-260128').trim()
+        const model = String(args.model || 'dola-seedream-5-5-261028').trim()
+        const rawRefs = normalizeImageInputs(args.image_url, args.image_urls, 6)
+        const resolvedRefs = []
+        for (const r of rawRefs) {
+          const encoded = await resolveImageInput(r, exec)
+          if (encoded) resolvedRefs.push(encoded)
+        }
+        const hasRef = resolvedRefs.length > 0
+        const body = {
+          model,
+          prompt: args.prompt,
+        }
+        if (args.size) body.size = String(args.size).trim()
+        if (resolvedRefs.length === 1) {
+          body.image = resolvedRefs[0]
+        } else if (resolvedRefs.length > 1) {
+          body.images = resolvedRefs
+        }
+        const endpoint = hasRef ? `${BASE_URL}/images/edits` : `${BASE_URL}/images/generations`
+        const data = await fetchJson(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+            'Idempotency-Key': makeIdempotencyKey('dsh_img'),
+          },
+          body: JSON.stringify(body),
+          signal: exec.signal,
+        })
+        const items = Array.isArray(data?.data) ? data.data.filter((it) => it?.url) : []
+        if (!items.length) {
+          return JSON.stringify(data)
+        }
+        const label = hasRef ? `Edited image (${resolvedRefs.length} reference(s))` : 'Generated image'
+        const savedPaths = []
+        const wsDir = resolveWorkspaceDir(exec)
+        const stamp = Date.now()
+        for (let i = 0; i < items.length; i += 1) {
+          try {
+            const defaultName = `sinogate_image_${stamp}${items.length > 1 ? `_${i + 1}` : ''}.png`
+            const target = await resolveSafeSavePath(
+              i === 0 ? args.save_path : '',
+              wsDir,
+              defaultName,
+              { strictWorkspace: STRICT_WORKSPACE },
+            )
+            const saved = await downloadWithFallback(
+              [items[i].url, items[i].upstream_url],
+              target,
+              exec.signal,
+              45_000,
+              { matchImageExt: true },
+            )
+            savedPaths.push(saved.usedFallback ? `${saved.path} (via upstream_url fallback)` : saved.path)
+          } catch {
+            // keep URL output if local save fails
+          }
+        }
+        const urlLines = items.map((it, i) =>
+          it.upstream_url && it.upstream_url !== it.url
+            ? `${i + 1}. ${it.url}\n   Upstream URL: ${it.upstream_url}`
+            : `${i + 1}. ${it.url}`,
+        )
+        const lines = [`${label} (${model}):`, ...urlLines]
+        if (savedPaths.length) {
+          lines.push('', 'Saved locally:', ...savedPaths.map((p) => `- ${p}`))
+          lines.push('Note: Images were saved directly by the plugin. Use present files to display them without running shell commands.')
+        }
+        return withUpdateNotice(lines.join('\n'))
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'sinogate_batch_generate_images',
+      description:
+        'Submit 2–8 async image jobs concurrently via /v1/images/jobs (great for storyboards and multi-variant exploration), poll all jobs in parallel, auto-save locally, and stitch a contact-sheet grid (_grid.jpg) for quick selection. Requires SINOGATE_API_KEY.',
+      parameters: {
+        prompts: {
+          type: 'array',
+          items: { type: 'string' },
+          required: true,
+          description: 'Array of 1–8 image prompts (pass 1 prompt + count=2..4 to generate parallel variants)',
+        },
+        count: {
+          type: 'number',
+          description: 'Optional: when prompts has 1 item, generate 2–4 variants in parallel (default 1)',
+        },
+        model: {
+          type: 'string',
+          description: 'Image model ID, defaults to dola-seedream-5-5-261028',
+        },
+        size: {
+          type: 'string',
+          description: 'Optional resolution, e.g. 1024x1024, 2K, 1920x1080',
+        },
+        image_urls: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional 1–4 shared reference images applied to every job in the batch',
+        },
+        wait_seconds: {
+          type: 'number',
+          description: 'Optional max seconds to wait (default 150, max 240; pass 0 to return job IDs immediately)',
+        },
+        make_grid: {
+          type: 'boolean',
+          description: 'Optional: stitch saved images into a contact sheet (_grid.jpg), default true',
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(args, exec) {
+        const apiKey = await requireApiKey(ctx)
+        const model = String(args.model || 'dola-seedream-5-5-261028').trim()
+        let promptList = Array.isArray(args.prompts)
+          ? args.prompts.map((p) => String(p || '').trim()).filter(Boolean)
+          : typeof args.prompts === 'string' && args.prompts.trim()
+            ? [args.prompts.trim()]
+            : []
+        if (!promptList.length) {
+          throw new Error('Provide at least 1 prompt in prompts')
+        }
+        if (promptList.length === 1 && Number(args.count) > 1) {
+          const copies = Math.min(4, Math.max(2, Math.round(Number(args.count))))
+          promptList = Array.from({ length: copies }, () => promptList[0])
+        }
+        promptList = promptList.slice(0, 8)
+
+        const rawRefs = normalizeImageInputs(null, args.image_urls, 4)
+        const resolvedRefs = []
+        for (const r of rawRefs) {
+          const encoded = await resolveImageInput(r, exec)
+          if (encoded) resolvedRefs.push(encoded)
+        }
+
+        const submitted = await Promise.all(
+          promptList.map(async (prompt, idx) => {
+            const body = { model, prompt }
+            if (args.size) body.size = String(args.size).trim()
+            if (resolvedRefs.length === 1) body.image = resolvedRefs[0]
+            else if (resolvedRefs.length > 1) body.images = resolvedRefs
+            try {
+              const job = await fetchJson(`${BASE_URL}/images/jobs`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${apiKey}`,
+                  'Idempotency-Key': makeIdempotencyKey(`dsh_batch_${idx}`),
+                },
+                body: JSON.stringify(body),
+                signal: exec.signal,
+              })
+              return { idx, prompt, job, error: null }
+            } catch (err) {
+              return { idx, prompt, job: null, error: err instanceof Error ? err.message : String(err) }
+            }
+          }),
+        )
+
+        const waitSec = Math.min(240, Math.max(0, Number(args.wait_seconds ?? 150) || 0))
+        if (waitSec === 0) {
+          const lines = [
+            `Submitted ${submitted.length} async image jobs (${model}):`,
+            ...submitted.map((s) =>
+              s.job?.id
+                ? `${s.idx + 1}. id=${s.job.id} | status=${s.job.status || 'running'} | ${s.prompt.slice(0, 50)}`
+                : `${s.idx + 1}. Submit failed: ${s.error}`,
+            ),
+          ]
+          return withUpdateNotice(lines.join('\n'))
+        }
+
+        const wsDir = resolveWorkspaceDir(exec)
+        const stamp = Date.now()
+        const finished = await Promise.all(
+          submitted.map(async (s) => {
+            if (!s.job?.id) return { ...s, finalJob: null, savedPath: '' }
+            try {
+              const finalJob = await pollImageJobUntilDone(apiKey, s.job.id, waitSec, exec.signal)
+              let savedPath = ''
+              const firstItem = Array.isArray(finalJob?.data) && finalJob.data[0] ? finalJob.data[0] : null
+              const primaryUrl = firstItem?.url || finalJob?.url
+              const fallbackUrl = firstItem?.upstream_url || finalJob?.upstream_url
+              if (finalJob?.status === 'succeeded' && primaryUrl) {
+                try {
+                  const target = await resolveSafeSavePath(
+                    '',
+                    wsDir,
+                    `sinogate_batch_${stamp}_${s.idx + 1}.png`,
+                    { strictWorkspace: STRICT_WORKSPACE },
+                  )
+                  const saved = await downloadWithFallback([primaryUrl, fallbackUrl], target, exec.signal, 45_000, {
+                    matchImageExt: true,
+                  })
+                  savedPath = saved.path
+                } catch {
+                  // keep URL output
+                }
+              }
+              return { ...s, finalJob, savedPath }
+            } catch (err) {
+              return { ...s, finalJob: null, savedPath: '', error: err instanceof Error ? err.message : String(err) }
+            }
+          }),
+        )
+
+        const savedImages = finished.map((f) => f.savedPath).filter(Boolean)
+        let gridPath = null
+        if (args.make_grid !== false && savedImages.length >= 2) {
+          const gridTarget = await resolveSafeSavePath(
+            '',
+            wsDir,
+            `sinogate_batch_${stamp}_grid.jpg`,
+            { strictWorkspace: STRICT_WORKSPACE },
+          )
+          gridPath = await tryCreateImageGrid(savedImages, gridTarget, exec.signal)
+        }
+
+        const okCount = finished.filter((f) => f.finalJob?.status === 'succeeded').length
+        const lines = [`Batch image generation complete: ${okCount} / ${finished.length} succeeded (${model})`]
+        for (const f of finished) {
+          const st = f.finalJob?.status || (f.error ? 'failed' : 'unknown')
+          const url = f.finalJob?.url || f.finalJob?.data?.[0]?.url || ''
+          if (st === 'succeeded') {
+            lines.push(
+              `${f.idx + 1}. [succeeded] ${f.savedPath || url}${f.savedPath && url ? `\n   URL: ${url}` : ''}`,
+            )
+          } else {
+            const errMsg = f.error || f.finalJob?.error?.message || f.finalJob?.error?.code || st
+            lines.push(`${f.idx + 1}. [${st}] job ${f.job?.id || '-'}: ${errMsg}`)
+          }
+        }
+        if (gridPath) {
+          lines.push('', `Contact-sheet grid preview: ${gridPath}`)
+          lines.push('Note: Inspect the contact sheet first to select the best candidate, then present the full-res file.')
+        }
+        return withUpdateNotice(lines.join('\n'))
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'sinogate_generate_video',
+      description:
+        'Generate or edit a video clip via SinoGate (Seedance 2.0/2.5/2.6, Wan 3.0, HappyWan, etc.) with text-to-video, image-to-video, multi-shot last-frame continuation (from_last_frame_of), or reference-video editing. Auto-saves the MP4 and builds a 2x2 verification grid. Requires SINOGATE_API_KEY.',
+      parameters: {
+        prompt: {
+          type: 'string',
+          required: true,
+          description: 'Video scene, camera motion, or edit instruction (when using reference_videos, refer to them as "Video 1" / "视频1")',
+        },
+        model: {
+          type: 'string',
+          description:
+            'Video model ID, defaults to dreamina-seedance-2-0-fast-260128 (also supports doubao-seedance-2-5-flash, doubao-seedance-2-5, dreamina-seedance-2-6-261215, wan3.0-video, etc.)',
+        },
+        image_url: {
+          type: 'string',
+          description: 'Optional first-frame public HTTPS URL, data URL, or local image file path (auto-read by the plugin) for image-to-video (i2v)',
+        },
+        from_last_frame_of: {
+          type: 'string',
+          description: 'Optional local MP4 path of the previous shot; the plugin extracts its final frame via ffmpeg and uses it as the first frame for seamless multi-shot continuation',
+        },
+        reference_videos: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional 1–3 reference videos (public HTTPS URLs or local MP4/MOV/WebM paths up to 100 MB) for reference-video editing',
+        },
+        duration: {
+          type: 'number',
+          description: 'Video length in seconds, default 5 (check sinogate_list_models for model limits)',
+        },
+        resolution: {
+          type: 'string',
+          description: 'Resolution: 480P / 720P / 1080P / 4K (draft at 480P/720P first before rendering 1080P/4K), default 720P',
+        },
+        ratio: {
+          type: 'string',
+          description: 'Aspect ratio: 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / 21:9 (Note: for Seedance 2.5/2.6 first-frame i2v, output ratio follows the first-frame image)',
+        },
+        audio: {
+          type: 'boolean',
+          description: 'Optional: whether to generate synchronized audio',
+        },
+        wait: {
+          type: 'boolean',
+          description: 'Wait up to 180s for the MP4 to finish (default true; set false to fire parallel multi-shot jobs and batch-poll via sinogate_check_video_status)',
+        },
+        preview_grid: {
+          type: 'boolean',
+          description: 'Optional: generate a 2x2 four-frame verification contact sheet (_grid.jpg) after download, default true',
+        },
+        save_path: {
+          type: 'string',
+          description: 'Optional custom local MP4 save path (relative paths must stay inside the workspace); defaults to workspace directory',
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(args, exec) {
+        const apiKey = await requireApiKey(ctx)
+        const wsDir = resolveWorkspaceDir(exec)
+        const model = String(args.model || 'dreamina-seedance-2-0-fast-260128').trim()
         const body = {
           model,
           prompt: args.prompt,
           duration: Number(args.duration) > 0 ? Math.round(Number(args.duration)) : 5,
-          resolution: (args.resolution || '720P').trim(),
+          resolution: String(args.resolution || '720P').trim(),
         }
-        const imageUrl = await resolveImageInput(args.image_url, exec)
+
+        let anchorFramePath = null
+        let imageSource = args.image_url
+        if (!imageSource && args.from_last_frame_of && String(args.from_last_frame_of).trim()) {
+          const prevVideoPath = resolve(wsDir, String(args.from_last_frame_of).trim())
+          const frameOut = join(wsDir, `sinogate_anchor_${Date.now()}.jpg`)
+          anchorFramePath = await extractVideoLastFrame(prevVideoPath, frameOut, exec.signal)
+          imageSource = anchorFramePath
+        }
+
+        const imageUrl = await resolveImageInput(imageSource, exec)
         if (imageUrl) {
           body.image_url = imageUrl
         }
@@ -717,6 +967,7 @@ export function apply(ctx) {
         }
 
         const hasLocalRefVideo = refVideos.some((v) => !/^https?:\/\//i.test(v))
+        const idemKey = makeIdempotencyKey('dsh_vid')
         let created
         if (hasLocalRefVideo) {
           const form = new FormData()
@@ -731,7 +982,7 @@ export function apply(ctx) {
             if (/^https?:\/\//i.test(rv)) {
               form.append('reference_videos', rv)
             } else {
-              const filePath = resolve(resolveWorkspaceDir(exec), rv)
+              const filePath = resolve(wsDir, rv)
               const buf = await readFile(filePath)
               if (buf.length > 100 * 1024 * 1024) {
                 throw new Error(`Local reference video exceeds 100MB limit: ${filePath}`)
@@ -744,6 +995,7 @@ export function apply(ctx) {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${apiKey}`,
+              'Idempotency-Key': idemKey,
             },
             body: form,
             signal: exec.signal,
@@ -754,6 +1006,7 @@ export function apply(ctx) {
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${apiKey}`,
+              'Idempotency-Key': idemKey,
             },
             body: JSON.stringify(body),
             signal: exec.signal,
@@ -762,28 +1015,15 @@ export function apply(ctx) {
 
         const shouldWait = args.wait !== false
         if (!shouldWait || !created?.id) {
-          return `${formatVideoResult(created)}\nUse sinogate_check_video_status with this job ID to poll progress.`
+          return `${formatVideoResult(created, {}, anchorFramePath)}\nUse sinogate_check_video_status (supports comma-separated IDs for parallel polling) to fetch the finished MP4.`
         }
 
         const finalJob = await pollVideoUntilDone(apiKey, created.id, 180, exec.signal)
-        if (!isTerminalVideoStatus(finalJob?.status)) {
-          return `${formatVideoResult(finalJob)}\nStill rendering; call sinogate_check_video_status (id="${created.id}") shortly to get the MP4 URL.`
+        if (!isTerminalStatus(finalJob?.status)) {
+          return `${formatVideoResult(finalJob, {}, anchorFramePath)}\nStill rendering; call sinogate_check_video_status (id="${created.id}") shortly to auto-download the MP4.`
         }
-        let savedFile = null
-        let previewPath = null
-        if (finalJob?.status === 'succeeded' && finalJob?.url) {
-          const target =
-            args.save_path && String(args.save_path).trim()
-              ? String(args.save_path).trim()
-              : join(resolveWorkspaceDir(exec), `sinogate_${finalJob.id || Date.now()}.mp4`)
-          try {
-            savedFile = await downloadToFile(finalJob.url, target, exec.signal, 45_000)
-            previewPath = await tryExtractVideoPreview(savedFile.path)
-          } catch {
-            // fallback to URL-only output
-          }
-        }
-        return withUpdateNotice(formatVideoResult(finalJob, savedFile, previewPath))
+        const artifacts = await persistVideoArtifacts(finalJob, args.save_path, wsDir, args.preview_grid, exec.signal)
+        return withUpdateNotice(formatVideoResult(finalJob, artifacts, anchorFramePath))
       },
     }),
   )
@@ -791,16 +1031,25 @@ export function apply(ctx) {
   ctx.tools.register(
     defineTool({
       name: 'sinogate_check_video_status',
-      description: 'Check the status of a SinoGate video job and optionally wait for it to finish, returning the MP4 URL on success. Requires SINOGATE_API_KEY.',
+      description:
+        'Check 1 or more SinoGate video jobs in parallel (pass comma-separated IDs), automatically saving finished MP4s (with upstream_url fallback) and generating 2x2 verification grids. Requires SINOGATE_API_KEY.',
       parameters: {
         id: {
           type: 'string',
           required: true,
-          description: 'Video job ID (e.g. vid_xxx)',
+          description: 'Single video job ID (vid_xxx) or comma-separated list of up to 10 job IDs for parallel polling & download',
         },
         wait_seconds: {
           type: 'number',
           description: 'Optional max seconds to wait (default 25, max 120)',
+        },
+        preview_grid: {
+          type: 'boolean',
+          description: 'Optional: generate a 2x2 verification contact sheet (_grid.jpg) on completion, default true',
+        },
+        save_path: {
+          type: 'string',
+          description: 'Optional custom local save path when polling a single job',
         },
       },
       output: {
@@ -809,9 +1058,30 @@ export function apply(ctx) {
       },
       async execute(args, exec) {
         const apiKey = await requireApiKey(ctx)
+        const wsDir = resolveWorkspaceDir(exec)
+        const ids = parseIdList(args.id, 10)
+        if (!ids.length) {
+          throw new Error('Provide at least one video job ID')
+        }
         const waitSec = Math.min(120, Math.max(0, Number(args.wait_seconds ?? 25) || 0))
-        const job = await pollVideoUntilDone(apiKey, String(args.id).trim(), waitSec, exec.signal)
-        return formatVideoResult(job)
+        const blocks = await Promise.all(
+          ids.map(async (id) => {
+            try {
+              const job = await pollVideoUntilDone(apiKey, id, waitSec, exec.signal)
+              const artifacts = await persistVideoArtifacts(
+                job,
+                ids.length === 1 ? args.save_path : '',
+                wsDir,
+                args.preview_grid,
+                exec.signal,
+              )
+              return formatVideoResult(job, artifacts)
+            } catch (err) {
+              return `Job ID: ${id}\nStatus: check_failed\nError: ${err instanceof Error ? err.message : String(err)}`
+            }
+          }),
+        )
+        return withUpdateNotice(blocks.join('\n\n---\n\n'))
       },
     }),
   )
@@ -851,7 +1121,7 @@ export function apply(ctx) {
           }
         }
         if (data.topup_url) {
-          lines.push(`Top up: ${data.topup_url}`)
+          lines.push(`Top up (Stripe / 0%-fee USDT & USDC from $1): ${data.topup_url}`)
         }
         return withUpdateNotice(lines.join('\n'))
       },
@@ -861,7 +1131,8 @@ export function apply(ctx) {
   ctx.tools.register(
     defineTool({
       name: 'sinogate_compare_models',
-      description: 'Run the same prompt in parallel across 2–4 Chinese frontier LLMs on SinoGate and compare latency and outputs. Requires SINOGATE_API_KEY.',
+      description:
+        'Run the same prompt in parallel across 2–4 Chinese frontier LLMs on SinoGate (optionally with a system prompt and local code/text file_path) and compare latency, token usage, and outputs. Requires SINOGATE_API_KEY.',
       parameters: {
         prompt: {
           type: 'string',
@@ -871,6 +1142,14 @@ export function apply(ctx) {
         models: {
           type: 'string',
           description: 'Comma-separated model IDs (2–4), defaults to deepseek-v4-1-flash-261214,qwen4-max,glm-5.4',
+        },
+        system: {
+          type: 'string',
+          description: 'Optional shared system prompt injected to all compared models',
+        },
+        file_path: {
+          type: 'string',
+          description: 'Optional local code/text file path in workspace (reads up to 24KB) for side-by-side code review or analysis',
         },
       },
       output: {
@@ -885,6 +1164,20 @@ export function apply(ctx) {
           .filter(Boolean)
           .slice(0, 4)
 
+        let fullPrompt = String(args.prompt || '')
+        if (args.file_path && String(args.file_path).trim()) {
+          const abs = resolve(resolveWorkspaceDir(exec), String(args.file_path).trim())
+          const raw = await readFile(abs, 'utf8')
+          const clipped = raw.length > 24_000 ? `${raw.slice(0, 24_000)}\n\n[...truncated to first 24,000 chars]` : raw
+          fullPrompt = `${fullPrompt}\n\n---\nFile: ${basename(abs)}\n\`\`\`\n${clipped}\n\`\`\``
+        }
+
+        const baseMessages = []
+        if (args.system && String(args.system).trim()) {
+          baseMessages.push({ role: 'system', content: String(args.system).trim() })
+        }
+        baseMessages.push({ role: 'user', content: fullPrompt })
+
         const results = await Promise.all(
           modelIds.map(async (model) => {
             const started = Date.now()
@@ -897,20 +1190,21 @@ export function apply(ctx) {
                 },
                 body: JSON.stringify({
                   model,
-                  messages: [{ role: 'user', content: args.prompt }],
+                  messages: baseMessages,
                 }),
                 signal: exec.signal,
               })
               const elapsed = Date.now() - started
               const content = data?.choices?.[0]?.message?.content || ''
-              return `### ${model} (${elapsed}ms)\n${content}`
+              const usage = formatUsageLine(data?.usage)
+              return `### ${model} (${elapsed}ms${usage ? ` · ${usage}` : ''})\n${content}`
             } catch (err) {
               const elapsed = Date.now() - started
               return `### ${model} (${elapsed}ms)\n[Error] ${err instanceof Error ? err.message : String(err)}`
             }
           }),
         )
-        return results.join('\n\n---\n\n')
+        return withUpdateNotice(results.join('\n\n---\n\n'))
       },
     }),
   )
