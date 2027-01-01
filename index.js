@@ -797,8 +797,11 @@ export function apply(ctx) {
         prompts: {
           type: 'array',
           items: { type: 'string' },
-          required: true,
-          description: 'Array of 1–8 image prompts (pass 1 prompt + count=2..4 to generate parallel variants)',
+          description: 'Recommended: array of 1–8 image prompts (e.g. ["scene 1", "scene 2"]). Pass 1 prompt + count=2..4 to generate parallel variants.',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Optional alias for a single prompt (equivalent to prompts: [prompt], pair with count=2..4 for variants).',
         },
         count: {
           type: 'number',
@@ -834,10 +837,11 @@ export function apply(ctx) {
         const apiKey = await resolveApiKey(ctx)
         if (!apiKey) return missingApiKeyGuide()
         const model = String(args.model || 'dola-seedream-5-5-261028').trim()
-        let promptList = Array.isArray(args.prompts)
-          ? args.prompts.map((p) => String(p || '').trim()).filter(Boolean)
-          : typeof args.prompts === 'string' && args.prompts.trim()
-            ? [args.prompts.trim()]
+        const rawPrompts = args.prompts ?? args.prompt
+        let promptList = Array.isArray(rawPrompts)
+          ? rawPrompts.map((p) => String(p || '').trim()).filter(Boolean)
+          : typeof rawPrompts === 'string' && rawPrompts.trim()
+            ? [rawPrompts.trim()]
             : []
         if (!promptList.length) {
           throw new Error('Provide at least 1 prompt in prompts')
