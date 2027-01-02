@@ -366,7 +366,34 @@ async function fetchJson(url, options = {}) {
     data = { raw: text }
   }
   if (!res.ok) {
-    const msg = data?.error?.message || data?.message || `HTTP ${res.status}`
+    const code = String(data?.error?.code || data?.code || '').trim().toLowerCase()
+    const msg = String(data?.error?.message || data?.message || `HTTP ${res.status}`).trim()
+    if (res.status === 401 || code === 'invalid_api_key' || code === 'unauthorized') {
+      throw new Error(
+        `SinoGate API key is invalid or not saved (HTTP 401: ${msg}). Open DSH Settings -> Models -> SinoGate, verify your full sk-sg-... key (no trailing spaces) and click Save, or create a new key at https://sinogate.ai/app/keys?utm_source=dsh. [Important: stop retrying and show these steps to the user.]`,
+      )
+    }
+    if (
+      res.status === 402 ||
+      code === 'insufficient_quota' ||
+      code === 'insufficient_balance' ||
+      code === 'key_budget_exceeded' ||
+      (res.status === 429 && /quota|balance|credit|budget/i.test(msg))
+    ) {
+      throw new Error(
+        `Insufficient SinoGate balance or API key spend cap reached (${code || res.status}: ${msg}). Top up from $1 (Stripe or 0%-fee USDT/USDC) at https://sinogate.ai/app/credits?utm_source=dsh or raise the key cap. [Important: terminal billing error—DO NOT retry automatically; stop immediately and show the top-up link above to the user.]`,
+      )
+    }
+    if (code === 'content_policy_violation' || /content_policy_violation/i.test(msg)) {
+      throw new Error(
+        `Upstream content safety check rejected this request (not billed): ${msg}. Adjust the prompt or reference image instead of retrying identically.`,
+      )
+    }
+    if (code === 'reference_image_download_failed' || /reference_image_download_failed/i.test(msg)) {
+      throw new Error(
+        `Upstream failed to download the remote reference image URL: ${msg}. Prefer passing a local file path inside the workspace so the plugin uploads it directly.`,
+      )
+    }
     throw new Error(`SinoGate API error (${res.status}): ${msg}`)
   }
   return data

@@ -1,6 +1,6 @@
 {
   "name": "@sinogate/dsh-plugin",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "SinoGate multimodal studio for DeepSeek Harness: one USD key (Stripe & 0%-fee USDT/USDC) for Seedream / Qwen-Image batch images, Seedance / Wan multi-shot video continuation, and DeepSeek / Qwen / GLM / Kimi / MiniMax LLMs — with cross-model vision, daily spend briefings, and 4 built-in scenario Skills.",
   "license": "MIT",
   "type": "module",
