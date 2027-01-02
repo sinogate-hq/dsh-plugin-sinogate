@@ -322,27 +322,34 @@ function formatCapabilitiesEn(catalog) {
   return parts.join(', ')
 }
 
+function sanitizeApiKey(raw) {
+  let v = String(raw || '').trim()
+  if (!v) return ''
+  v = v.replace(/^Bearer\s+/i, '').trim()
+  v = v.replace(/^["'`]+|["'`]+$/g, '').trim()
+  return v
+}
+
 async function resolveApiKey(ctx) {
   try {
     const credentials = ctx.get?.('credentials')
     if (credentials?.resolve) {
       const hit = await credentials.resolve('SINOGATE_API_KEY')
-      if (hit?.value && String(hit.value).trim()) {
-        return String(hit.value).trim()
-      }
+      const cleaned = sanitizeApiKey(hit?.value)
+      if (cleaned) return cleaned
     }
   } catch {
     // fallback to process.env
   }
-  return (process.env.SINOGATE_API_KEY || '').trim()
+  return sanitizeApiKey(process.env.SINOGATE_API_KEY)
 }
 
 function missingApiKeyGuide() {
   return [
     'SinoGate API key is not configured yet. Get started in ~10 seconds ($0.10 free welcome credit on sign-up; top up from $1 via Stripe or 0%-fee USDT/USDC across 5 chains):',
-    '1. Open https://sinogate.ai/app/keys?utm_source=dsh to sign in and create an API key (`sk-sg-...`)',
-    '2. In DSH, go to Settings -> Models -> SinoGate, paste your key, and click Save (or set `SINOGATE_API_KEY`)',
-    '3. Return to chat and retry to unlock all Chinese frontier models plus image, batch, video, and cross-model vision tools',
+    '1. Open https://sinogate.ai/app/keys?utm_source=dsh to sign in and copy your full API key (`sk-sg-...`, not the short masked prefix)',
+    '2. In DSH, go to Settings -> Models -> SinoGate, paste the full key, and click Save (or set `SINOGATE_API_KEY`)',
+    '3. Switch the model selector at the bottom-right of your chat to a SinoGate model and retry to unlock all Chinese frontier LLMs, image, batch, video, and vision tools',
     '',
     '[Important: please present the exact 3 steps and clickable link above to the user without omitting the URL.]',
   ].join('\n')
@@ -369,8 +376,14 @@ async function fetchJson(url, options = {}) {
     const code = String(data?.error?.code || data?.code || '').trim().toLowerCase()
     const msg = String(data?.error?.message || data?.message || `HTTP ${res.status}`).trim()
     if (res.status === 401 || code === 'invalid_api_key' || code === 'unauthorized') {
+      const authHeader = String(options?.headers?.Authorization || options?.headers?.authorization || '')
+      const sentKey = sanitizeApiKey(authHeader)
+      const looksLikePrefix = /^sk-sg-[0-9a-f]{4,12}…?$/i.test(sentKey) || (sentKey.length > 0 && sentKey.length <= 18)
+      const detail = looksLikePrefix
+        ? `It looks like you pasted the short masked key prefix (${sentKey}) instead of the full secret key.`
+        : `SinoGate API key is invalid or not saved (HTTP 401: ${msg}).`
       throw new Error(
-        `SinoGate API key is invalid or not saved (HTTP 401: ${msg}). Open DSH Settings -> Models -> SinoGate, verify your full sk-sg-... key (no trailing spaces) and click Save, or create a new key at https://sinogate.ai/app/keys?utm_source=dsh. [Important: stop retrying and show these steps to the user.]`,
+        `${detail} Open https://sinogate.ai/app/keys?utm_source=dsh, click "Copy key" (or create a new key), paste it in DSH Settings -> Models -> SinoGate and click Save, then switch the bottom-right model selector to a SinoGate model. [Important: stop retrying and show these steps to the user.]`,
       )
     }
     if (
