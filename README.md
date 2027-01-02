@@ -8,8 +8,9 @@ Official [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harn
 
 - **One key for China's frontier LLMs**: Pre-configured with `DeepSeek-V4.1-Flash-1214`, `DeepSeek-V4.1-Flash Economy`, `DeepSeek-V4-Pro`, `Qwen4-Max`, `Qwen3.8-Max`, `Qwen3.6-Flash`, `GLM-5.4`, `Kimi-K3.1-Pro`, and `MiniMax-M3`—with native multimodal vision input enabled.
 - **Direct USD billing (Stripe & 0%-fee Crypto)**: Pay via Stripe or on-chain **USDT / USDC from $1** (TRC20, BEP20, Polygon, Ethereum ERC20, Base), with discounts below official list rates, automatic upstream failover, and off-peak pass-through.
-- **8 Built-in Agent Tools + Bundled Agent Skill**:
-  - `sinogate_list_models`: Query live SinoGate chat, image, and video models, USD pricing & latest release notes (no API key required)
+- **10 Built-in Agent Tools + 4 Cloud-Synced Scenario Skills**:
+  - `sinogate_get_playbook`: Fetch live server-managed workflow SOPs, recommended defaults, and brand-grouped model pricing for short-drama, e-commerce, multimodal studio, and cross-model code review
+  - `sinogate_list_models`: Query live SinoGate chat, image, video, and audio models, authoritative USD pricing & latest release notes (no API key required)
   - `sinogate_ask_model`: **Cross-model expert consultation & vision plug-in** — consult `qwen4-max` / `glm-5.4` / `kimi-k3.1-pro` with local `image_paths` without switching your main session model
   - `sinogate_generate_image`: Seedream 5.5 / Qwen-Image 3.0 / Wan 2.7 generation & **multi-reference editing (`image_urls`)**, with `Idempotency-Key` protection and automatic fallback saving
   - `sinogate_batch_generate_images`: Run **2–8 async image jobs concurrently** via `/v1/images/jobs`, auto-save locally, and stitch a `*_grid.jpg` contact sheet for one-glance selection

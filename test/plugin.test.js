@@ -42,14 +42,19 @@ test('bundle manifest declares cordis patch, lib helpers, and native DSH skill',
   assert.ok(pkg.files.includes('.dsh'))
   assert.ok(pkg.files.includes('cordis.patch.yml'))
 
-  const skill = await readFile(
-    new URL('../.dsh/skills/sinogate-multimodal-studio/SKILL.md', import.meta.url),
-    'utf8',
-  )
-  assert.match(skill, /^---\r?\nname:\s*sinogate-multimodal-studio/m)
-  assert.match(skill, /sinogate_ask_model/)
-  assert.match(skill, /sinogate_batch_generate_images/)
-  assert.match(skill, /from_last_frame_of/)
+  for (const [dirName, scene] of [
+    ['sinogate-multimodal-studio', 'multimodal'],
+    ['sinogate-short-drama', 'short_drama'],
+    ['sinogate-ecommerce-studio', 'ecommerce'],
+    ['sinogate-code-review-arena', 'code_review'],
+  ]) {
+    const skill = await readFile(
+      new URL(`../.dsh/skills/${dirName}/SKILL.md`, import.meta.url),
+      'utf8',
+    )
+    assert.match(skill, new RegExp(`^---\\r?\\nname:\\s*${dirName}`, 'm'))
+    assert.match(skill, new RegExp(`sinogate_get_playbook\\(scene="${scene}"\\)`))
+  }
 })
 
 test('magic-byte detection aligns extensions and rejects non-image local files', async () => {

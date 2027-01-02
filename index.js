@@ -29,12 +29,13 @@ const PKG_VERSION = (() => {
 })()
 
 const BASE_URL = (process.env.SINOGATE_BASE_URL || 'https://api.sinogate.ai/v1').replace(/\/+$/, '')
-const CATALOG_URL = (process.env.SINOGATE_CATALOG_URL || 'https://sinogate.ai/admin/models').replace(/\/+$/, '')
 const CHANGELOG_URL = (process.env.SINOGATE_CHANGELOG_URL || 'https://sinogate.ai/changelog.json').replace(/\/+$/, '')
 const STRICT_WORKSPACE = /^(1|true|yes)$/i.test(String(process.env.SINOGATE_STRICT_WORKSPACE || ''))
 const CHANGELOG_TTL_MS = 6 * 60 * 60 * 1000
+const PLAYBOOK_TTL_MS = 5 * 60 * 1000
 let lastChangelogAt = 0
 let cachedChangelogLine = ''
+const playbookCache = new Map()
 
 async function fetchLatestChangelogLine(signal) {
   if (cachedChangelogLine && Date.now() - lastChangelogAt < CHANGELOG_TTL_MS) {
@@ -99,12 +100,12 @@ function maybeLowBalanceNotice(availableBalance, topupUrl) {
 }
 
 function estimateChatCostUsd(usage, cat) {
-  if (!usage || !cat?.pricing) return null
-  const p = cat.pricing
-  const inPrice = Number(p.input_per_1m_tokens)
-  const outPrice = Number(p.output_per_1m_tokens)
+  const rates = cat?.chat_rates
+  if (!usage || !rates) return null
+  const inPrice = Number(rates.input_per_1m)
+  const outPrice = Number(rates.output_per_1m)
   if (!Number.isFinite(inPrice) || !Number.isFinite(outPrice) || (inPrice <= 0 && outPrice <= 0)) return null
-  const cachePrice = Number(p.cache_input_per_1m_tokens)
+  const cachePrice = Number(rates.cache_input_per_1m)
   const promptTokens = Number(usage.prompt_tokens) || 0
   const completionTokens = Number(usage.completion_tokens) || 0
   const cachedTokens = Number(usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens ?? 0) || 0
@@ -179,147 +180,58 @@ function withUpdateNotice(text) {
   return text
 }
 
-function fmtNum(n) {
-  const num = Number(n)
-  if (!Number.isFinite(num)) return ''
-  return String(Number(num.toFixed(4)))
-}
-
-function formatTierRatesEn(formula) {
-  const pick = (re) => {
-    const m = formula.match(re)
-    return m ? Number(m[1]) : null
+async function fetchStudioPlaybook(apiKey, rawScene, signal) {
+  const scene = String(rawScene || 'multimodal').trim().toLowerCase() || 'multimodal'
+  const cached = playbookCache.get(scene)
+  if (cached && Date.now() - cached.fetchedAt < PLAYBOOK_TTL_MS) {
+    return cached.text
   }
-  const p = pick(/\bp\s*\*\s*([\d.]+)/)
-  const c = pick(/\bc\s*\*\s*([\d.]+)/)
-  const cr = pick(/\bcr\s*\*\s*([\d.]+)/)
-  const cc = pick(/\bcc\s*\*\s*([\d.]+)/)
-  const parts = []
-  if (p != null) parts.push(`in $${fmtNum(p)}`)
-  if (c != null) parts.push(`out $${fmtNum(c)}`)
-  if (cr != null) parts.push(`cache-read $${fmtNum(cr)}`)
-  if (cc != null) parts.push(`cache-write $${fmtNum(cc)}`)
-  return parts.join('/')
-}
-
-function formatChatBillingExprEn(expr) {
-  const tiers = []
-  const re = /tier\(\s*"([^"]+)"\s*,\s*([^)]+)\)/g
-  let m
-  while ((m = re.exec(expr)) !== null) {
-    const rates = formatTierRatesEn(m[2])
-    if (rates) tiers.push({ name: m[1], rates })
+  const params = new URLSearchParams({
+    scene,
+    lang: 'en',
+    client: 'dsh',
+    client_version: PKG_VERSION || '0.4.8',
+    tool_prefix: 'sinogate_',
+  })
+  const headers = {
+    Accept: 'application/json',
+    Authorization: `Bearer ${apiKey}`,
   }
-  if (!tiers.length) return ''
-
-  const peak = tiers.find((t) => t.name === 'peak')
-  const idle = tiers.find((t) => t.name === 'idle')
-  if (peak && idle) {
-    let windowHint = ''
-    if (/weekday\([^)]*\)\s*>=\s*1[\s\S]*hour\([^)]*\)\s*>=\s*9[\s\S]*hour\([^)]*\)\s*<\s*18/.test(expr)) {
-      windowHint = '(Mon-Fri 09:00-12:00/14:00-18:00 UTC+8)'
-    } else if (/hour\([^)]*\)\s*>=\s*8[\s\S]*hour\([^)]*\)\s*<\s*22/.test(expr)) {
-      windowHint = '(08:00-22:00 UTC+8)'
+  if (cached?.etag) {
+    headers['If-None-Match'] = cached.etag
+  }
+  const res = await fetch(`${BASE_URL}/studio/playbook?${params.toString()}`, { headers, signal })
+  if (res.status === 304 && cached?.text) {
+    cached.fetchedAt = Date.now()
+    return cached.text
+  }
+  const raw = await res.text()
+  let data = null
+  try {
+    data = raw ? JSON.parse(raw) : null
+  } catch {
+    data = { raw }
+  }
+  if (!res.ok) {
+    const code = String(data?.error?.code || data?.code || '').trim().toLowerCase()
+    const msg = String(data?.error?.message || data?.message || `HTTP ${res.status}`).trim()
+    if (res.status === 401 || code === 'invalid_api_key' || code === 'unauthorized') {
+      const looksLikePrefix = /^sk-sg-[0-9a-f]{6,12}…?$/i.test(apiKey) || (apiKey.length > 0 && apiKey.length <= 20)
+      const detail = looksLikePrefix
+        ? `It looks like you pasted the short masked key prefix (${apiKey}) instead of the full secret key.`
+        : `SinoGate API key is invalid or not saved (HTTP 401: ${msg}).`
+      throw new Error(
+        `${detail} Open https://sinogate.ai/app/keys?utm_source=dsh to copy the full key (or create a new one), paste and save it in DSH Settings -> Models -> SinoGate, and select a SinoGate model at the bottom-right of your chat. [Important: stop retrying immediately and show these steps to the user.]`,
+      )
     }
-    return `peak${windowHint} ${peak.rates}; off-peak ${idle.rates} (per 1M tokens)`
+    throw new Error(`SinoGate Studio API error (${res.status}): ${msg}`)
   }
-
-  const lenMatch = expr.match(/len\s*<=\s*(\d+)/)
-  if (lenMatch && tiers.length >= 2) {
-    const n = Number(lenMatch[1])
-    const threshold = n >= 1000 && n % 1000 === 0 ? `${n / 1000}K` : String(n)
-    return `<=${threshold} ${tiers[0].rates}; >${threshold} ${tiers[1].rates} (per 1M tokens)`
-  }
-
-  if (tiers.length === 1) {
-    return `${tiers[0].rates} (per 1M tokens)`
-  }
-  return `${tiers.map((t) => `${t.name} ${t.rates}`).join('; ')} (per 1M tokens)`
-}
-
-function formatUsdPricing(catalog) {
-  if (!catalog) return ''
-  if (catalog.free) return 'Free'
-  const p = catalog.pricing
-  if (!p) return ''
-  const expr = String(p.billing_expr || '').trim()
-
-  if (expr.startsWith('video:')) {
-    try {
-      const cfg = JSON.parse(expr.slice(6))
-      if (Array.isArray(cfg?.bands) && cfg.bands.length) {
-        const parts = cfg.bands
-          .map((b) => {
-            const rate = b.usdPerSec ?? b.perSec ?? b.audio ?? b.noAudio
-            if (rate == null) return ''
-            return `${b.name} $${fmtNum(rate)}/s`
-          })
-          .filter(Boolean)
-        if (parts.length) return parts.join(' / ')
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  if (expr.startsWith('image:')) {
-    try {
-      const cfg = JSON.parse(expr.slice(6))
-      if (cfg?.kind === 'flat' && cfg.usd != null) {
-        return `$${fmtNum(cfg.usd)}/img`
-      }
-      if (Array.isArray(cfg?.bands) && cfg.bands.length) {
-        const parts = cfg.bands
-          .map((b) => (b.output != null ? `${b.name} $${fmtNum(b.output)}/img` : ''))
-          .filter(Boolean)
-        if (parts.length) return parts.join(' / ')
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  if (expr && !expr.startsWith('video:') && !expr.startsWith('image:')) {
-    const tiered = formatChatBillingExprEn(expr)
-    if (tiered) return tiered
-  }
-
-  if (p.per_image != null && Number(p.per_image) > 0) {
-    return `$${fmtNum(p.per_image)}/img`
-  }
-
-  const parts = []
-  if (p.input_per_1m_tokens != null && Number(p.input_per_1m_tokens) > 0) {
-    parts.push(`in $${fmtNum(p.input_per_1m_tokens)}`)
-  }
-  if (p.output_per_1m_tokens != null && Number(p.output_per_1m_tokens) > 0) {
-    parts.push(`out $${fmtNum(p.output_per_1m_tokens)}`)
-  }
-  if (p.cache_input_per_1m_tokens != null && Number(p.cache_input_per_1m_tokens) > 0) {
-    parts.push(`cache-read $${fmtNum(p.cache_input_per_1m_tokens)}`)
-  }
-  if (parts.length) {
-    return `${parts.join('/')} (per 1M tokens)`
-  }
-  return ''
-}
-
-function formatCapabilitiesEn(catalog) {
-  const gp = catalog?.generation_params
-  if (!gp || typeof gp !== 'object') return ''
-  const parts = []
-  if (Array.isArray(gp.video_resolutions) && gp.video_resolutions.length) {
-    parts.push(`res ${gp.video_resolutions.join('/')}`)
-  }
-  if (Array.isArray(gp.video_durations) && gp.video_durations.length) {
-    const min = gp.video_durations[0]
-    const max = gp.video_durations[gp.video_durations.length - 1]
-    parts.push(`dur ${min === max ? `${min}s` : `${min}-${max}s`}`)
-  }
-  if (Array.isArray(gp.image_sizes) && gp.image_sizes.length) {
-    parts.push(`sizes ${gp.image_sizes.join('/')}`)
-  }
-  return parts.join(', ')
+  const markdown = typeof data?.playbook_markdown === 'string' && data.playbook_markdown.trim()
+    ? data.playbook_markdown.trim()
+    : JSON.stringify(data)
+  const etag = res.headers.get('etag') || ''
+  playbookCache.set(scene, { etag, text: markdown, fetchedAt: Date.now() })
+  return markdown
 }
 
 function sanitizeApiKey(raw) {
@@ -557,12 +469,13 @@ export function apply(ctx) {
 
   ctx.tools.register(
     defineTool({
-      name: 'sinogate_list_models',
-      description: 'List all live models on SinoGate (sinogate.ai) with IDs, modalities, live USD pricing, and video/image parameter specs. Supports keyword filtering (e.g. deepseek, qwen, glm, kimi, seedream, seedance, wan, video, image).',
+      name: 'sinogate_get_playbook',
+      description:
+        'Fetch SinoGate live server-managed workflow playbook, recommended defaults, and brand-grouped model pricing for a scenario (short_drama, ecommerce, multimodal, or code_review). Fetch once per session and follow it. Requires SINOGATE_API_KEY.',
       parameters: {
-        query: {
+        scene: {
           type: 'string',
-          description: 'Optional filter keyword, e.g. deepseek, qwen, glm, kimi, seedream, seedance, wan, video, image',
+          description: 'Target scenario: short_drama, ecommerce, multimodal (default), or code_review',
         },
       },
       output: {
@@ -570,39 +483,47 @@ export function apply(ctx) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args, exec) {
-        const [data, catalogRes, changelogLine] = await Promise.all([
-          fetchJson(`${BASE_URL}/models`, { signal: exec.signal }),
-          fetchJson(CATALOG_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}',
-            signal: exec.signal,
-          }).catch(() => null),
+        const apiKey = await resolveApiKey(ctx)
+        if (!apiKey) return missingApiKeyGuide()
+        const markdown = await fetchStudioPlaybook(apiKey, args.scene, exec.signal)
+        return withUpdateNotice(markdown)
+      },
+    }),
+  )
+
+  ctx.tools.register(
+    defineTool({
+      name: 'sinogate_list_models',
+      description: 'List all live models on SinoGate (sinogate.ai) with IDs, modalities, authoritative live USD pricing, and capability specs. Supports keyword filtering (e.g. deepseek, qwen, glm, kimi, seedream, seedance, wan, video, image, audio).',
+      parameters: {
+        query: {
+          type: 'string',
+          description: 'Optional filter keyword, e.g. deepseek, qwen, glm, kimi, seedream, seedance, wan, video, image, audio',
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute(args, exec) {
+        const q = (args.query || '').trim()
+        const qs = new URLSearchParams({ lang: 'en' })
+        if (q) qs.set('query', q)
+        const [catalogData, changelogLine] = await Promise.all([
+          fetchJson(`${BASE_URL}/studio/catalog?${qs.toString()}`, { signal: exec.signal }),
           fetchLatestChangelogLine(exec.signal).catch(() => ''),
         ])
-        const list = Array.isArray(data?.data) ? data.data : []
-        const catalogRaw = catalogRes?.data
-        const catalogList = Array.isArray(catalogRaw) ? catalogRaw : (catalogRaw?.data ?? [])
-        const catalogById = new Map(catalogList.map((m) => [m.id, m]))
-        const q = (args.query || '').trim().toLowerCase()
-        const filtered = q
-          ? list.filter((m) =>
-              `${m.id || ''} ${m.display_name || ''} ${m.description || ''} ${(m.modalities || []).join(' ')}`
-                .toLowerCase()
-                .includes(q),
-            )
-          : list
-        if (!filtered.length) {
+        const list = Array.isArray(catalogData?.data) ? catalogData.data : []
+        if (!list.length) {
           return q ? `No models matched "${args.query}".` : 'No models returned.'
         }
         const hasKey = Boolean(await resolveApiKey(ctx))
-        const body = filtered
+        const body = list
           .map((m) => {
-            const cat = catalogById.get(m.id)
             const mods = Array.isArray(m.modalities) ? m.modalities.join(', ') : 'chat'
-            const price = formatUsdPricing(cat)
-            const caps = formatCapabilitiesEn(cat)
-            const extras = [price ? `price: ${price}` : '', caps].filter(Boolean).join(' | ')
+            const price = m.price_display ? `price: ${m.price_display}` : ''
+            const caps = m.capabilities_display || ''
+            const extras = [price, caps].filter(Boolean).join(' | ')
             return `- ${m.id} (${m.display_name || m.id}) [${mods}]${extras ? ` — ${extras}` : ''}`
           })
           .join('\n')
@@ -1018,7 +939,7 @@ export function apply(ctx) {
     defineTool({
       name: 'sinogate_generate_video',
       description:
-        'Generate or edit a video clip via SinoGate (Seedance 2.0/2.5/2.6, Wan 3.0, HappyWan, etc.) with text-to-video, image-to-video, multi-shot last-frame continuation (from_last_frame_of), or reference-video editing. Auto-saves the MP4 and builds a 2x2 verification grid. Requires SINOGATE_API_KEY.',
+        'Generate or edit a video clip via SinoGate (Kling, Seedance, HappyWan, Wan) with text-to-video, image-to-video, multi-shot last-frame continuation (from_last_frame_of), or reference-video editing. Auto-saves the MP4 and builds a 2x2 verification grid. Call sinogate_get_playbook first for live model recommendations. Requires SINOGATE_API_KEY.',
       parameters: {
         prompt: {
           type: 'string',
@@ -1028,7 +949,7 @@ export function apply(ctx) {
         model: {
           type: 'string',
           description:
-            'Video model ID, defaults to dreamina-seedance-2-0-fast-260128 (also supports doubao-seedance-2-5-flash, doubao-seedance-2-5, dreamina-seedance-2-6-261215, wan3.0-video, etc.)',
+            'Video model ID (call sinogate_get_playbook or sinogate_list_models first for live models and pricing)',
         },
         image_url: {
           type: 'string',
@@ -1397,12 +1318,7 @@ export function apply(ctx) {
         baseMessages.push({ role: 'user', content: fullPrompt })
 
         const [catalogRes, results] = await Promise.all([
-          fetchJson(CATALOG_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}',
-            signal: exec.signal,
-          }).catch(() => null),
+          fetchJson(`${BASE_URL}/studio/catalog?modality=chat&lang=en`, { signal: exec.signal }).catch(() => null),
           Promise.all(
             modelIds.map(async (model) => {
               const started = Date.now()
@@ -1429,8 +1345,7 @@ export function apply(ctx) {
             }),
           ),
         ])
-        const catalogRaw = catalogRes?.data
-        const catalogList = Array.isArray(catalogRaw) ? catalogRaw : (catalogRaw?.data ?? [])
+        const catalogList = Array.isArray(catalogRes?.data) ? catalogRes.data : []
         const catalogById = new Map(catalogList.map((m) => [m.id, m]))
         const formatted = results.map((r) => {
           if (r.error) return `### ${r.model} (${r.elapsed}ms)\n[Error] ${r.error}`
