@@ -1,25 +1,31 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
+import { gzipSync } from 'node:zlib'
 import {
   alignImageExt,
   detectImageExt,
   detectImageMime,
   detectVideoMime,
   downloadWithFallback,
+  extractFfmpegFromTgz,
   extractVideoLastFrame,
   makeIdempotencyKey,
   normalizeImageInputs,
+  parseDurationFromFfmpegStderr,
   parseIdList,
+  resolveFfmpegBin,
   resolveImageInput,
   resolveSafeSavePath,
   tryCreateImageGrid,
   tryExtractVideoGrid,
   tryExtractVideoPreview,
+  verifySha512Integrity,
 } from '../lib/media.js'
 
 const execFileAsync = promisify(execFile)
@@ -176,6 +182,90 @@ test('ffmpeg last-frame extraction, 2x2 video grid, and batch image grid work en
     const imgGrid = await tryCreateImageGrid([lastFrame, preview], join(dir, 'batch_grid.jpg'))
     assert.ok(imgGrid && imgGrid.endsWith('batch_grid.jpg'))
     assert.equal(detectImageExt(await readFile(imgGrid)), '.jpg')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+function buildSyntheticTar(name, payload) {
+  const hdr = Buffer.alloc(512, 0)
+  hdr.write(name, 0, 'utf8')
+  hdr.write('0000755\0', 100, 'ascii')
+  hdr.write(`${payload.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii')
+  hdr[156] = 48 // '0' regular file
+  hdr.write('ustar\0', 257, 'ascii')
+  const pad = (512 - (payload.length % 512)) % 512
+  return Buffer.concat([hdr, payload, Buffer.alloc(pad, 0), Buffer.alloc(1024, 0)])
+}
+
+test('auto-managed ffmpeg resolver verifies SHA-512, fails over mirrors, unpacks tgz, and parses stderr duration', async () => {
+  assert.equal(parseDurationFromFfmpegStderr('  Duration: 00:01:05.25, start: 0.000000'), 65.25)
+  assert.equal(parseDurationFromFfmpegStderr('no duration here'), 0)
+
+  const fakeBin = Buffer.from('FAKE-FFMPEG-BINARY-CONTENT-1234567890')
+  const tgz = gzipSync(buildSyntheticTar('package/ffmpeg.exe', fakeBin))
+  const integrity = `sha512-${createHash('sha512').update(tgz).digest('base64')}`
+
+  assert.equal(verifySha512Integrity(tgz, integrity), true)
+  assert.equal(verifySha512Integrity(Buffer.from('tampered'), integrity), false)
+
+  const unpacked = await extractFfmpegFromTgz(tgz, 10)
+  assert.deepEqual(unpacked, fakeBin)
+
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-sg-auto-ff-'))
+  try {
+    const calls = []
+    const mockFetch = async (url) => {
+      calls.push(url)
+      if (url.includes('mirror1')) return { ok: false, status: 503 }
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => tgz.buffer.slice(tgz.byteOffset, tgz.byteOffset + tgz.byteLength),
+      }
+    }
+    const spec = { pkg: '@ffmpeg-installer/win32-x64', file: 'win32-x64-4.1.0.tgz', binName: 'ffmpeg.exe', integrity }
+    const binPath = await resolveFfmpegBin(undefined, {
+      skipSystemCheck: true,
+      skipVerifyExec: true,
+      cacheDir: dir,
+      platform: 'win32',
+      arch: 'x64',
+      spec,
+      minBytes: 10,
+      registries: ['https://mirror1.test', 'https://mirror2.test'],
+      fetchImpl: mockFetch,
+    })
+    assert.equal(calls.length, 2)
+    assert.ok(binPath.endsWith('ffmpeg.exe'))
+    assert.deepEqual(await readFile(binPath), fakeBin)
+
+    const binPath2 = await resolveFfmpegBin(undefined, {
+      skipSystemCheck: true,
+      skipVerifyExec: true,
+      cacheDir: dir,
+      platform: 'win32',
+      arch: 'x64',
+      spec,
+      fetchImpl: async () => { throw new Error('should not fetch when cached') },
+    })
+    assert.equal(binPath2, binPath)
+
+    const badDir = join(dir, 'bad')
+    await assert.rejects(
+      () => resolveFfmpegBin(undefined, {
+        skipSystemCheck: true,
+        skipVerifyExec: true,
+        cacheDir: badDir,
+        platform: 'win32',
+        arch: 'x64',
+        spec: { ...spec, integrity: 'sha512-INVALIDHASH==' },
+        minBytes: 10,
+        registries: ['https://mirror2.test'],
+        fetchImpl: mockFetch,
+      }),
+      /SHA-512/,
+    )
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

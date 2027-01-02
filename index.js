@@ -190,7 +190,7 @@ async function fetchStudioPlaybook(apiKey, rawScene, signal) {
     scene,
     lang: 'en',
     client: 'dsh',
-    client_version: PKG_VERSION || '0.4.8',
+    client_version: PKG_VERSION || '0.4.9',
     tool_prefix: 'sinogate_',
   })
   const headers = {
@@ -471,7 +471,7 @@ export function apply(ctx) {
     defineTool({
       name: 'sinogate_get_playbook',
       description:
-        'Fetch SinoGate live server-managed workflow playbook, recommended defaults, and brand-grouped model pricing for a scenario (short_drama, ecommerce, multimodal, or code_review). Fetch once per session and follow it. Requires SINOGATE_API_KEY.',
+        'Fetch SinoGate live server-managed workflow playbook, recommended defaults, and complete brand-grouped model pricing for a scenario (short_drama, ecommerce, multimodal, or code_review). The response already includes all live models and pricing — do NOT also call sinogate_list_models in parallel. Fetch once per session. Requires SINOGATE_API_KEY.',
       parameters: {
         scene: {
           type: 'string',

@@ -5,5 +5,5 @@ description: Multi-model blind code review & architecture audit playbook using S
 
 # Multi-Model Cross Code Review Arena
 
-1. **Fetch live playbook first**: Call `sinogate_get_playbook(scene="code_review")` once at the start of the session to get SinoGate's live complementary model lineup and P0/P1/P2 cross-review rubric.
+1. **Fetch live playbook first**: Call `sinogate_get_playbook(scene="code_review")` once at the start of the session to get SinoGate's live complementary model lineup, live pricing, and P0/P1/P2 cross-review rubric (do NOT also call `sinogate_list_models` in parallel).
 2. Follow the returned `playbook_markdown` to run `sinogate_compare_models`, cross-verify findings, and present a prioritized action checklist.
